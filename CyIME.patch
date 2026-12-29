@@ -1,0 +1,1305 @@
+diff --git a/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingLanguages.kt b/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingLanguages.kt
+index 5a29c1abc..0f6024bd0 100644
+--- a/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingLanguages.kt
++++ b/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingLanguages.kt
+@@ -7,11 +7,10 @@ import com.kingzcheung.xime.settings.InputLanguage
+  * 日语假名用它的输出当特征和假名模板比对（HandwritingTemplates）。都不需要公式模型。
+  */
+ object HandwritingLanguages {
+-    fun supports(language: InputLanguage): Boolean =
+-        language == InputLanguage.CHINESE || language == InputLanguage.ENGLISH || language == InputLanguage.JAPANESE
++    /** 手写输入始终使用中文手写：不论当前是英文、日语还是其它语言，都走中文手写识别。 */
++    fun supports(language: InputLanguage): Boolean = true
+ 
+-    fun recognitionLanguageForKeyboard(language: InputLanguage): InputLanguage? =
+-        language.takeIf { supports(it) }
++    fun recognitionLanguageForKeyboard(language: InputLanguage): InputLanguage? = InputLanguage.CHINESE
+ 
+     /** 英文候选：只留单个英文字母或数字，按原概率排序去重。 */
+     fun latinCandidates(raw: List<HandwritingCandidate>, limit: Int): List<HandwritingCandidate> =
+@@ -19,10 +18,9 @@ object HandwritingLanguages {
+             .filter { it.score.isFinite() && it.score >= 0f }
+             .distinctBy { it.char }.sortedByDescending { it.score }.take(limit.coerceAtLeast(0)).toList()
+ 
+-    /** 手写打开时切换语言：新语言也能手写（内置手写模型在）就留在手写，换成新语言的识别。 */
+-    fun keepsHandwritingOnSwitch(language: InputLanguage, hasBuiltinModel: Boolean): Boolean =
+-        hasBuiltinModel && supports(language)
++    /** 手写打开时切换语言：始终留在中文手写（内置手写模型在即可）。 */
++    fun keepsHandwritingOnSwitch(language: InputLanguage, hasBuiltinModel: Boolean): Boolean = hasBuiltinModel
+ 
+     fun unavailableMessage(language: InputLanguage): String = if (language == InputLanguage.UNSPECIFIED)
+-        "当前方案未标注语言，请在「已安装的方案」里给它选语言后再手写" else "暂不支持${language.displayName}手写，请先切换到中文"
++        "当前方案未标注语言，请在「已安装的方案」里给它选语言后再手写" else "中文手写模型未就绪，请在「扩展 › 模型」下载中文手写模型"
+ }
+diff --git a/app/src/main/java/com/kingzcheung/xime/handwriting/training/TrainingPrompt.kt b/app/src/main/java/com/kingzcheung/xime/handwriting/training/TrainingPrompt.kt
+index cca1540e1..6cfd53406 100644
+--- a/app/src/main/java/com/kingzcheung/xime/handwriting/training/TrainingPrompt.kt
++++ b/app/src/main/java/com/kingzcheung/xime/handwriting/training/TrainingPrompt.kt
+@@ -1,8 +1,5 @@
+ package com.kingzcheung.xime.handwriting.training
+ 
+-import java.nio.ByteBuffer
+-import java.nio.charset.CodingErrorAction
+-
+ /** 训练模式题目类型，写入样本的 `type` 字段。 */
+ enum class TrainingPromptType(val key: String, val title: String) {
+     Kana("kana", "假名"),
+@@ -20,7 +17,7 @@ enum class TrainingPromptType(val key: String, val title: String) {
+  * 与样本的 [TrainingPromptType] 分开：几个公式题库写出的样本类型都是 formula。
+  */
+ enum class TrainingBank(val id: String, val title: String, val inMenu: Boolean = true) {
+-    /** 真实公式和推导；用户导入的公式（CSV）也合并在这里出题。 */
++    /** 真实公式和推导。 */
+     MathFormula("formula_math", "公式"),
+     Japanese("japanese", "日语句子"),
+     English("english", "英语"),
+@@ -32,8 +29,6 @@ enum class TrainingBank(val id: String, val title: String, val inMenu: Boolean =
+     Text("text", "自己的文字"),
+     /** 识别检查认错、还没写到认对就跳过的题；认对一次后自动移出。 */
+     Missed("missed", "认错的字"),
+-    /** 已合并进“公式”，不再单独列出；保留以兼容旧的进度记录。 */
+-    ImportedFormula("formula", "导入公式", inMenu = false),
+     /** 随机生成的公式，暂不在菜单里出现，代码保留以后可再开。 */
+     RandomFormula("formula_random", "随机公式", inMenu = false),
+     /** 「贡献手写样本」的固定题目（见 HandwritingContribution）；自用包在题库菜单最后单独列出，样本另存。 */
+@@ -109,12 +104,24 @@ object BuiltinTrainingPrompts {
+     /** 粘贴的任意文字作为一道自定义题；看起来像 LaTeX 的用 KaTeX 渲染。 */
+     fun custom(text: String): TrainingPrompt {
+         val label = text.trim()
+-        val latex = FormulaCsvParser.stripDelimiters(label).takeIf { looksLikeLatex(label) }
++        val latex = stripDelimiters(label).takeIf { looksLikeLatex(label) }
+         return TrainingPrompt("custom:$label", TrainingPromptType.Custom, label, latex, source = "clipboard")
+     }
+ 
+     internal fun looksLikeLatex(text: String): Boolean =
+         text.startsWith("$") || text.contains('\\') || Regex("[\\^_]\\{|[A-Za-z0-9)][\\^_][A-Za-z0-9]").containsMatchIn(text)
++
++    /** 去掉 `$$...$$`、`$...$`、`\[...\]` 定界符。 */
++    internal fun stripDelimiters(value: String): String {
++        var s = value.trim()
++        for ((open, close) in listOf("$$" to "$$", "\\[" to "\\]", "$" to "$")) {
++            if (s.length >= open.length + close.length && s.startsWith(open) && s.endsWith(close)) {
++                s = s.substring(open.length, s.length - close.length).trim()
++                break
++            }
++        }
++        return s
++    }
+ }
+ 
+ /**
+@@ -156,103 +163,3 @@ enum class PromptBankFile(val fileName: String, val type: TrainingPromptType, va
+         )
+     }.distinctBy { it.id }.toList()
+ }
+-
+-/**
+- * 公式题库 CSV 解析：两列 `file_name,LaTeX`，首行为表头，字段可用双引号包裹（`""` 转义）。
+- * 无法按 UTF-8 解码的字节会被丢弃并把该题标记为 repaired，不会让整个导入失败。
+- */
+-object FormulaCsvParser {
+-
+-    data class Result(val prompts: List<TrainingPrompt>, val skippedRows: Int, val repairedRows: Int)
+-
+-    fun parse(bytes: ByteArray, sourceName: String): Result {
+-        val text = decodeLenient(bytes).removePrefix("﻿")
+-        val rows = splitCsv(text)
+-        val prompts = mutableListOf<TrainingPrompt>()
+-        var skipped = 0
+-        var repaired = 0
+-        val seenIds = HashSet<String>()
+-        for ((index, row) in rows.withIndex()) {
+-            if (index == 0 && row.firstOrNull()?.trim()?.equals("file_name", ignoreCase = true) == true) continue
+-            if (row.size < 2) {
+-                if (row.any { it.isNotBlank() }) skipped++
+-                continue
+-            }
+-            val fileName = row[0].trim()
+-            val rawLatex = row.subList(1, row.size).joinToString(",")
+-            val damaged = rawLatex.contains(REPLACEMENT) || fileName.contains(REPLACEMENT)
+-            val latex = stripDelimiters(rawLatex.replace(REPLACEMENT.toString(), ""))
+-            if (latex.isEmpty()) {
+-                skipped++
+-                continue
+-            }
+-            if (damaged) repaired++
+-            var id = "formula:$sourceName:${fileName.ifEmpty { "row$index" }}"
+-            if (!seenIds.add(id)) id = "$id#$index".also { seenIds.add(it) }
+-            prompts += TrainingPrompt(
+-                id = id,
+-                type = TrainingPromptType.Formula,
+-                label = latex,
+-                latex = latex,
+-                source = "$sourceName:$fileName",
+-                repaired = damaged,
+-            )
+-        }
+-        return Result(prompts, skipped, repaired)
+-    }
+-
+-    private const val REPLACEMENT = '�'
+-
+-    private fun decodeLenient(bytes: ByteArray): String =
+-        Charsets.UTF_8.newDecoder()
+-            .onMalformedInput(CodingErrorAction.REPLACE)
+-            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+-            .decode(ByteBuffer.wrap(bytes))
+-            .toString()
+-
+-    /** 去掉 `$$...$$`、`$...$`、`\[...\]` 定界符。 */
+-    internal fun stripDelimiters(value: String): String {
+-        var s = value.trim()
+-        for ((open, close) in listOf("$$" to "$$", "\\[" to "\\]", "$" to "$")) {
+-            if (s.length >= open.length + close.length && s.startsWith(open) && s.endsWith(close)) {
+-                s = s.substring(open.length, s.length - close.length).trim()
+-                break
+-            }
+-        }
+-        return s
+-    }
+-
+-    /** 最小 RFC 4180 解析：支持引号字段、字段内逗号和 `""`，CRLF/LF 行尾。 */
+-    internal fun splitCsv(text: String): List<List<String>> {
+-        val rows = mutableListOf<List<String>>()
+-        var row = mutableListOf<String>()
+-        val field = StringBuilder()
+-        var inQuotes = false
+-        var i = 0
+-        while (i < text.length) {
+-            val c = text[i]
+-            if (inQuotes) {
+-                if (c == '"') {
+-                    if (i + 1 < text.length && text[i + 1] == '"') {
+-                        field.append('"'); i++
+-                    } else {
+-                        inQuotes = false
+-                    }
+-                } else {
+-                    field.append(c)
+-                }
+-            } else when (c) {
+-                '"' -> if (field.isEmpty()) inQuotes = true else field.append(c)
+-                ',' -> { row.add(field.toString()); field.clear() }
+-                '\r' -> Unit
+-                '\n' -> { row.add(field.toString()); field.clear(); rows.add(row); row = mutableListOf() }
+-                else -> field.append(c)
+-            }
+-            i++
+-        }
+-        if (field.isNotEmpty() || row.isNotEmpty()) {
+-            row.add(field.toString()); rows.add(row)
+-        }
+-        return rows
+-    }
+-}
+diff --git a/app/src/main/java/com/kingzcheung/xime/handwriting/training/TrainingSampleStore.kt b/app/src/main/java/com/kingzcheung/xime/handwriting/training/TrainingSampleStore.kt
+index adcb63d25..56bcb46dd 100644
+--- a/app/src/main/java/com/kingzcheung/xime/handwriting/training/TrainingSampleStore.kt
++++ b/app/src/main/java/com/kingzcheung/xime/handwriting/training/TrainingSampleStore.kt
+@@ -109,7 +109,6 @@ class TrainingSampleStore(private val context: Context, private val name: String
+ 
+     private val dir = File(context.filesDir, name).apply { mkdirs() }
+     private val samplesFile = File(dir, "samples.jsonl")
+-    private val formulaFile = File(dir, "formula_bank.jsonl")
+     private val missFile = File(dir, "misses.jsonl")
+     private val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+ 
+@@ -253,55 +252,6 @@ class TrainingSampleStore(private val context: Context, private val name: String
+         get() = prefs.getString("text_bank", "").orEmpty()
+         set(value) = prefs.edit().putString("text_bank", value).apply()
+ 
+-    fun loadFormulaBank(): List<TrainingPrompt> {
+-        if (!formulaFile.exists()) return emptyList()
+-        val out = mutableListOf<TrainingPrompt>()
+-        formulaFile.forEachLine(Charsets.UTF_8) { line ->
+-            if (line.isBlank()) return@forEachLine
+-            runCatching {
+-                val o = JSONObject(line)
+-                out += TrainingPrompt(
+-                    id = o.getString("id"),
+-                    type = TrainingPromptType.Formula,
+-                    label = o.getString("label"),
+-                    latex = o.optString("latex").ifEmpty { o.getString("label") },
+-                    source = o.optString("source", "import"),
+-                    repaired = o.optBoolean("repaired", false),
+-                )
+-            }
+-        }
+-        return out
+-    }
+-
+-    /**
+-     * 导入一个文件的公式题：替换同名文件之前导入的题，保留其它文件导入的题（例如 annotations.csv 和 Math 题库可以并存）。
+-     * 返回合并后的题库。
+-     */
+-    fun mergeFormulaBank(sourceName: String, prompts: List<TrainingPrompt>): List<TrainingPrompt> {
+-        val kept = loadFormulaBank().filterNot { it.source.substringBeforeLast(':') == sourceName }
+-        val merged = (kept + prompts).distinctBy { it.id }
+-        saveFormulaBank(merged)
+-        return merged
+-    }
+-
+-    fun saveFormulaBank(prompts: List<TrainingPrompt>) {
+-        val tmp = File(dir, "formula_bank.jsonl.tmp")
+-        tmp.bufferedWriter(Charsets.UTF_8).use { w ->
+-            for (p in prompts) {
+-                val o = JSONObject()
+-                    .put("id", p.id)
+-                    .put("label", p.label)
+-                    .put("latex", p.latex ?: p.label)
+-                    .put("source", p.source)
+-                if (p.repaired) o.put("repaired", true)
+-                w.write(o.toString()); w.write("\n")
+-            }
+-        }
+-        if (!tmp.renameTo(formulaFile)) {
+-            tmp.copyTo(formulaFile, overwrite = true); tmp.delete()
+-        }
+-    }
+-
+     fun position(bank: TrainingBank): Int = prefs.getInt("pos_${bank.id}", 0)
+ 
+     fun setPosition(bank: TrainingBank, index: Int) {
+diff --git a/app/src/main/java/com/kingzcheung/xime/rime/RimeEngine.kt b/app/src/main/java/com/kingzcheung/xime/rime/RimeEngine.kt
+index a6f1aaf33..bbaf58904 100644
+--- a/app/src/main/java/com/kingzcheung/xime/rime/RimeEngine.kt
++++ b/app/src/main/java/com/kingzcheung/xime/rime/RimeEngine.kt
+@@ -700,7 +700,6 @@ class RimeEngine {
+         if (!isInitialized) return false
+         return tryMutating(false) {
+             if (!nativeHasSession() && !createSession()) return@tryMutating false
+-            enforceAsciiWidth()
+             nativeProcessKey(keycode, mask)
+         }
+     }
+@@ -710,7 +709,6 @@ class RimeEngine {
+         return tryMutating(RimeProcessResult(false, "", "", "", emptyArray(), false, false, false)) {
+             if (!nativeHasSession() && !createSession())
+                 return@tryMutating RimeProcessResult(false, "", "", "", emptyArray(), false, false, false)
+-            enforceAsciiWidth()
+             withDisplayPreedit(nativeProcessKeyAndGetResult(keycode, mask))
+         }
+     }
+@@ -1395,18 +1393,12 @@ class RimeEngine {
+     private external fun nativeUndoPinyinSyllable(expectedInput: String, expectedSchema: String): Boolean
+     private external fun nativeSetCaret(caret: Int)
+ 
+-    // English stays half-width even after restoring full_shape from a Chinese schema.
+-    // Called under the engine lock; deliberate Chinese full-width input is unchanged.
+-    private fun enforceAsciiWidth() {
+-        if (nativeIsAsciiMode() && nativeGetOption("full_shape")) nativeSetOption("full_shape", false)
+-    }
+-
+     fun toggleAsciiMode(): Boolean {
+         // 用户显式切换操作：阻塞等待锁（部署/维护持锁时排队，完成后自动切换），
+         // 不静默失败；调用方保证不在主线程执行（ImeKeyRouter 的 key-process 线程）。
+         return mutateLocked {
+             if (!nativeHasSession() && !createSession()) return@mutateLocked false
+-            nativeToggleAsciiMode().also { enforceAsciiWidth() }
++            nativeToggleAsciiMode()
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeKeyRouter.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeKeyRouter.kt
+index e7b4f0ee5..3d9a4e12f 100644
+--- a/app/src/main/java/com/kingzcheung/xime/service/ImeKeyRouter.kt
++++ b/app/src/main/java/com/kingzcheung/xime/service/ImeKeyRouter.kt
+@@ -3587,14 +3587,10 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
+         // 英文单词方案不用 pendingEnglishText（字母进组字区），选的词就是上屏了，按空格再出下一批。
+         val wordsScheme = service.uiState.value.let { typesEnglishWords(it.inputProfile, it.isAsciiMode) }
+         val pending = if (nextWordPick && !autoSpace && !wordsScheme && picked != null && EnglishNextWords.key(picked) != null) picked else ""
+-        service.candidateState.value = service.candidateState.value.copy(
+-            pendingEnglishText = pending, associationCandidates = emptyList(), deletionRecovery = emptyList())
+-        // 选了同音字：刚才让开的建议条放回来（#929）。
+-        if (state.isDeletionRecovery) service.restoreParkedClipboardStrip()
++        // 手动点选候选词后退出所有候选（含联想、下一词与在途预测）。
++        clearAllCandidatesAfterTap()
+         hardwareNavigation.clear()
+         publishHardwareCandidateSelection()
+-        // 自动加了空格：光标前已是「词 + 空格」，直接出下一批（补全词也一样）。
+-        if (autoSpace && picked != null && EnglishNextWords.key(picked) != null) requestEnglishNextWords(picked)
+         return true
+     }
+ 
+@@ -4020,6 +4016,20 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
+             service.rimeEngine.readCandidateBatch(revision, offset, count)
+         }
+ 
++    /**
++     * 手动点选候选词后退出所有候选：清掉联想、补全、展开页等在途候选，取消预约的联想请求，
++     * 候选栏彻底收起。只用于「手动点击候选」，不用于打字按键（打字照常出候选）。
++     */
++    internal fun clearAllCandidatesAfterTap() {
++        service.predictionManager.invalidatePendingPredictions()
++        englishAutoSpace.disarm()
++        englishNextWordList = null
++        selectedEnglishCompletion.clear()
++        if (!service.candidateState.value.isShowingRecentClipboard) {
++            service.candidateState.value = CandidateState()
++        }
++    }
++
+     suspend fun selectCandidateAsync(index: Int, expandedCandidate: RimeCandidate? = null,
+         snapshot: CandidateState = service.candidateState.value, fromTap: Boolean = false) {
+         InputCommandOwner.requireOwner().requireCurrent(service.inputReadiness, service.uiState.value.inputSessionId)
+@@ -4225,6 +4235,7 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
+                 auxCode.onPartialChoice()
+             }
+         }
++        if (fromTap) clearAllCandidatesAfterTap()
+     }
+ 
+     /**
+@@ -4538,7 +4549,11 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
+             )
+         } else {
+             val snapshot = CandidatePressSnapshot.consume(index, global = false, fallback = service.candidateState.value)
+-            if (commitHeldCandidateEnglish(snapshot, index)) return
++            if (commitHeldCandidateEnglish(snapshot, index)) {
++                // 手动点选释义词典的英文候选同样退出所有候选。
++                clearAllCandidatesAfterTap()
++                return
++            }
+             postRimeJob("select") {
+                 selectCandidateAsync(index, snapshot = snapshot, fromTap = true)
+             }
+@@ -4879,6 +4894,7 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
+                     service.updateUI()
+                 }
+             }
++        clearAllCandidatesAfterTap()
+     }
+ 
+     /**
+diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt
+index 9d63aec8f..4046a36be 100644
+--- a/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt
++++ b/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt
+@@ -192,6 +192,7 @@ internal fun rememberImeKeyboardCallbacks(
+                 service.feedbackManager.performKeyPressEffect(view = view)
+                 service.keyRouter.selectAssociation(index)
+             },
++            onClearAllCandidates = { service.keyRouter.clearAllCandidatesAfterTap() },
+             onClearAssociation = {
+                 service.predictionManager.invalidatePendingPredictions()
+                 // 清空英文联想候选，并结束英文输入态：pendingEnglish 清空后，
+diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeSchemaController.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeSchemaController.kt
+index 1e03975b8..a041033e8 100644
+--- a/app/src/main/java/com/kingzcheung/xime/service/ImeSchemaController.kt
++++ b/app/src/main/java/com/kingzcheung/xime/service/ImeSchemaController.kt
+@@ -781,16 +781,15 @@ internal class ImeSchemaController(private val service: XimeInputMethodService)
+             switchSchema(service.previousSchemaId.ifEmpty { service.rimeEngine.getCurrentSchema() }.ifEmpty { "pinyin_simp" })
+             return
+         }
+-        val language = service.uiState.value.inputProfile.language
+-        // 中文、英文、日语都由内置汉字手写模型服务（英文取其中字母，假名拿它的输出比对模板），不需要公式模型
+-        val templateHandwriting = com.kingzcheung.xime.handwriting.HandwritingTemplates.Script.forLanguage(language)
+-            ?.available(service) == true
+-        val recognitionLanguage = com.kingzcheung.xime.handwriting.HandwritingLanguages.recognitionLanguageForKeyboard(language)
+-        if (recognitionLanguage == null && !templateHandwriting) {
+-            Toast.makeText(service, com.kingzcheung.xime.handwriting.HandwritingLanguages.unavailableMessage(language), Toast.LENGTH_SHORT).show()
++        // 手写输入始终使用中文手写：不走假名/字母模板分支，只检查中文手写模型是否就绪。
++        val recognitionLanguage = com.kingzcheung.xime.handwriting.HandwritingLanguages.recognitionLanguageForKeyboard(
++            service.uiState.value.inputProfile.language)
++        if (recognitionLanguage == null) {
++            Toast.makeText(service, com.kingzcheung.xime.handwriting.HandwritingLanguages.unavailableMessage(
++                service.uiState.value.inputProfile.language), Toast.LENGTH_SHORT).show()
+             return
+         }
+-        if (!templateHandwriting && !com.kingzcheung.xime.handwriting.HandwritingEngine.hasModel(service, recognitionLanguage!!)) {
++        if (!com.kingzcheung.xime.handwriting.HandwritingEngine.hasModel(service, recognitionLanguage)) {
+             Toast.makeText(service, "请先下载手写模型", Toast.LENGTH_SHORT).show()
+             // 直接打开手写模型的下载页；「模型管理」只列已安装的，没装时那里没有下载入口。
+             service.startActivity(settingsActivityIntent(service, HANDWRITING_MODEL_DOWNLOAD_ROUTE))
+@@ -809,13 +808,12 @@ internal class ImeSchemaController(private val service: XimeInputMethodService)
+      */
+     internal fun enterHandwritingForPen(): Boolean {
+         if (service.editorInputPolicy.locksNativeInput || handwritingOpen()) return false
+-        val language = service.uiState.value.inputProfile.language
+-        val templateHandwriting = com.kingzcheung.xime.handwriting.HandwritingTemplates.Script.forLanguage(language)
+-            ?.available(service) == true
+-        val recognitionLanguage = com.kingzcheung.xime.handwriting.HandwritingLanguages.recognitionLanguageForKeyboard(language)
+-        if (!templateHandwriting && (recognitionLanguage == null ||
+-                !com.kingzcheung.xime.handwriting.HandwritingEngine.hasModel(service, recognitionLanguage))) {
+-            FileLogger.w(XimeInputMethodService.TAG, "pen auto handwriting skipped: no handwriting for $language")
++        // 拔笔自动手写同样始终走中文手写。
++        val recognitionLanguage = com.kingzcheung.xime.handwriting.HandwritingLanguages.recognitionLanguageForKeyboard(
++            service.uiState.value.inputProfile.language)
++        if (recognitionLanguage == null ||
++            !com.kingzcheung.xime.handwriting.HandwritingEngine.hasModel(service, recognitionLanguage)) {
++            FileLogger.w(XimeInputMethodService.TAG, "pen auto handwriting skipped: no Chinese handwriting model")
+             return false
+         }
+         service.editorInputPolicy.choose(false)
+diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeSessionController.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeSessionController.kt
+index c69d68da2..c6d4061c6 100644
+--- a/app/src/main/java/com/kingzcheung/xime/service/ImeSessionController.kt
++++ b/app/src/main/java/com/kingzcheung/xime/service/ImeSessionController.kt
+@@ -898,8 +898,8 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
+     private fun loadSchemaSwitches(schemaId: String): List<com.kingzcheung.xime.viewmodel.SchemaSwitchUiState> {
+         if (schemaId.isEmpty()) return emptyList()
+         val defs = SchemaManager.getSchemaSwitches(service, schemaId)
+-        // 不能取英文态下恒为半角的值：切回中文不会重新读取，角标就会显示半角而实际上屏全角。
+-        val fullPunctuation = service.textCommit.punctuationWidthChoice()
++        // 英文态有独立的标点宽度选择（默认半角），中文沿用中文的宽度选择。
++        val fullPunctuation = service.textCommit.isFullWidthPunctuation()
+         // 全角/半角是标点宽度的唯一入口：方案里的 full_shape / half_shape / ascii_punct
+         //（含 options 选项组）不再作为独立菜单项重复列出；引擎选项改由 applyPunctuationWidth 同步。
+         val switches = defs.filterNot { isPunctuationWidthSwitch(it) }.map { def ->
+@@ -945,17 +945,15 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
+     }
+ 
+     /** Share the punctuation preference and serialize the shortcut with typed keys. */
++    /** 英文态与中文态各存一份宽度选择：英文输入时工具栏全角/半角按键照样显示、照样能切换。 */
+     internal fun togglePunctuationWidth(notifyAscii: Boolean = false) {
+         service.keyRouter.postRimeJob {
+-            if (service.uiState.value.isAsciiMode) {
+-                if (notifyAscii) withContext(Dispatchers.Main) {
+-                    android.widget.Toast.makeText(service, "英文模式使用半角标点", android.widget.Toast.LENGTH_SHORT).show()
+-                }
+-                return@postRimeJob
+-            }
++            val english = service.uiState.value.isAsciiMode ||
++                service.uiState.value.inputProfile.language == com.kingzcheung.xime.settings.InputLanguage.ENGLISH
+             val full = !service.textCommit.isFullWidthPunctuation()
+-            SettingsPreferences.setPunctuationFullWidth(service, full)
+-            applyPunctuationWidth(asciiMode = false)
++            if (english) SettingsPreferences.setEnglishPunctuationFullWidth(service, full)
++            else SettingsPreferences.setPunctuationFullWidth(service, full)
++            applyPunctuationWidth(asciiMode = service.uiState.value.isAsciiMode)
+             service.updateUI()
+             refreshSchemaSwitches()
+         }
+@@ -1011,8 +1009,8 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
+     /**
+      * 把用户持久化的标点宽度选择写回引擎选项，让菜单/键面显示与实际输出同源。
+      *
+-     * 全角/半角只作用于中文与日文：英文（ASCII）模式固定半角，只清掉全角字符输出
+-     * （ascii_punct 在英文态由 ascii_composer 接管，不动它，退出英文后中文标点不会被改写）。
++     * 全角/半角作用于中文、日文与英文：英文（ASCII）模式有独立的宽度选择，默认半角，
++     * 退出英文后中文标点不会被英文的切换改写。
+      * 用户从未选择过宽度时界面按全角显示，引擎也清掉 ascii_punct 和它对齐：雾凇的 ascii_punct 会存进用户目录，
+      * 笔画等方案不在开方案时复位，英文态留下的半角会一直带到中文里（#460）。
+      *
+@@ -1025,9 +1023,11 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
+         val language = InputLanguage.forSchema(service.rimeEngine.getCurrentSchema())
+         val japanese = language == InputLanguage.JAPANESE
+         service.rimeEngine.setOption(FULL_SHAPE_ASCII_OPTION, japanese)
+-        // 英文单词方案不开 ascii 也是英文：和英文模式一样固定半角，不随中文的全角选择。
++        // 英文输入（含 ASCII 模式、英文单词方案）按英文自己的宽度选择，工具栏按键可切换。
+         if (asciiMode || language == InputLanguage.ENGLISH) {
+-            service.rimeEngine.setOption("full_shape", false)
++            val englishFull = SettingsPreferences.englishPunctuationFullWidth(service)
++            service.rimeEngine.setOption("ascii_punct", !englishFull)
++            service.rimeEngine.setOption("full_shape", englishFull)
+             return
+         }
+         if (!SettingsPreferences.hasPunctuationFullWidth(service)) {
+diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeTextCommit.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeTextCommit.kt
+index fa1fd357e..d4da32577 100644
+--- a/app/src/main/java/com/kingzcheung/xime/service/ImeTextCommit.kt
++++ b/app/src/main/java/com/kingzcheung/xime/service/ImeTextCommit.kt
+@@ -173,11 +173,11 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
+      * 先结束当前候选，再提交字面内容；手势预览不走此入口。
+      */
+     internal fun isFullWidthPunctuation(): Boolean {
+-        // 全角/半角只作用于中文与日文：英文（ASCII）模式和西班牙、德、法、俄、韩语始终输出半角标点。
+-        // 日文的英数模式除外：全角英数、全角空格是日文输入的常用写法，跟随用户的选择。
+-        if (service.uiState.value.isAsciiMode && !isJapaneseProfile()) return false
+-        // 英文单词方案（cyime_english）不是 ascii 模式，也是英文，同样只出半角（11-12 反馈：英文键盘被自动转成全角）。
+-        if (service.uiState.value.inputProfile.language.typesLettersDirectly) return false
++        // 英文输入（含 ASCII 模式、英文单词方案）也有全角/半角选择：默认半角，工具栏按键可切换。
++        if (service.uiState.value.isAsciiMode ||
++            service.uiState.value.inputProfile.language == com.kingzcheung.xime.settings.InputLanguage.ENGLISH) {
++            return com.kingzcheung.xime.settings.SettingsPreferences.englishPunctuationFullWidth(service)
++        }
+         return punctuationWidthChoice()
+     }
+ 
+diff --git a/app/src/main/java/com/kingzcheung/xime/settings/InputProfile.kt b/app/src/main/java/com/kingzcheung/xime/settings/InputProfile.kt
+index 0de3037fc..4914d9953 100644
+--- a/app/src/main/java/com/kingzcheung/xime/settings/InputProfile.kt
++++ b/app/src/main/java/com/kingzcheung/xime/settings/InputProfile.kt
+@@ -18,11 +18,10 @@ enum class InputLanguage(val id: String, val displayName: String) {
+ 
+     companion object {
+         /**
+-         * The elder package offers only Chinese and English; see docs/development/elder-pack-spec.md.
+-         * 这个顺序就是各页列语言的默认顺序：中文、英文、日语，其余在后（用户 11-19：有的页面日语排在英语上面）。
++         * 只提供中文和英文：日语以及「更多语言」里的西、德、法、意、葡、俄、韩、越、马来等字母语言
++         * 不再在「语言与方案」及语言切换里出现（已安装方案的旧语言标记仍保留兼容）。
+          */
+-        val supported = if (com.kingzcheung.xime.BuildConfig.ELDER) listOf(CHINESE, ENGLISH)
+-            else listOf(CHINESE, ENGLISH, JAPANESE, SPANISH, GERMAN, FRENCH, ITALIAN, PORTUGUESE, RUSSIAN, KOREAN, VIETNAMESE, MALAY)
++        val supported = listOf(CHINESE, ENGLISH)
+         /**
+          * Languages a shipped speech recognizer can transcribe. Of the [LetterLanguage]s only Korean has one:
+          * SenseVoice also recognizes Korean (GitHub #453), so it is the only Korean recognizer.
+diff --git a/app/src/main/java/com/kingzcheung/xime/settings/SettingsPreferences.kt b/app/src/main/java/com/kingzcheung/xime/settings/SettingsPreferences.kt
+index dc7552f9c..aa96ef8ca 100644
+--- a/app/src/main/java/com/kingzcheung/xime/settings/SettingsPreferences.kt
++++ b/app/src/main/java/com/kingzcheung/xime/settings/SettingsPreferences.kt
+@@ -62,6 +62,13 @@ object SettingsPreferences {
+     fun setPunctuationFullWidth(context: Context, full: Boolean) {
+         getPrefs(context).edit().putBoolean(KEY_PUNCTUATION_FULL_WIDTH, full).apply()
+     }
++    /** 英文输入时的标点宽度：默认半角，工具栏全角/半角按键可在英文态独立切换。 */
++    const val KEY_ENGLISH_PUNCTUATION_FULL_WIDTH = "english_punctuation_full_width"
++    fun englishPunctuationFullWidth(context: Context): Boolean =
++        getPrefs(context).getBoolean(KEY_ENGLISH_PUNCTUATION_FULL_WIDTH, false)
++    fun setEnglishPunctuationFullWidth(context: Context, full: Boolean) {
++        getPrefs(context).edit().putBoolean(KEY_ENGLISH_PUNCTUATION_FULL_WIDTH, full).apply()
++    }
+ 
+     /** 输入成对符号：点开头的引号、括号、书名号时连结尾一起上屏，光标停在中间；默认关（用户 10-30：不成对是有意的设计）。 */
+     const val KEY_PAIRED_SYMBOLS = "paired_symbols"
+diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardCallbacks.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardCallbacks.kt
+index 6d4f8867f..bfe9f5904 100644
+--- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardCallbacks.kt
++++ b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardCallbacks.kt
+@@ -31,6 +31,8 @@ data class KeyboardCallbacks(
+     val isCandidateSnapshotCurrent: (com.kingzcheung.xime.service.CandidateState) -> Boolean = { true },
+     val onAssociationSelect: ((Int) -> Unit)? = null,
+     val onClearAssociation: (() -> Unit)? = null,
++    /** 手动点选候选（含手写候选）后清空所有候选状态，候选栏彻底收起。 */
++    val onClearAllCandidates: (() -> Unit)? = null,
+     val onToggleDarkMode: (() -> Unit)? = null,
+     val onCommitText: ((String) -> Unit)? = null,
+     /** 数字行点的字（和 [onCommitText] 同一条路，只是打着中文时数字先上屏候选，见 ImeTextCommit.literalSubmission）；null 时走 [onCommitText]。 */
+diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt
+index d6459c1c5..ea21ebb43 100644
+--- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt
++++ b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt
+@@ -533,8 +533,10 @@ fun KeyboardView(
+             .distinctUntilChanged()
+             .collect { viewModel.requestAutoCapsRefresh() }
+     }
+-    val punctuationFull = !state.isAsciiMode && !state.inputProfile.language.typesLettersDirectly && (state.schemaSwitches.firstOrNull { it.name == "full_shape" }?.currentIndex?.let { it == 1 }
+-        ?: SettingsPreferences.punctuationFullWidth(androidx.compose.ui.platform.LocalContext.current, true))
++    val punctuationFull = state.schemaSwitches.firstOrNull { it.name == "full_shape" }?.currentIndex?.let { it == 1 }
++        ?: (if (state.isAsciiMode || state.inputProfile.language == InputLanguage.ENGLISH)
++            SettingsPreferences.englishPunctuationFullWidth(androidx.compose.ui.platform.LocalContext.current)
++        else SettingsPreferences.punctuationFullWidth(androidx.compose.ui.platform.LocalContext.current, true))
+     // 打开了「跟随全角半角」的字母键角标按它换写法（KeysConfigHelper.getKeyGesture）；在画键之前更新。
+     com.kingzcheung.xime.settings.KeysConfigHelper.cornerFullWidth = punctuationFull
+     // 按住空格说话滑到右上角锁定：空格和键区右上角浮出的锁按钮共用这一份状态（SpaceVoiceLock）。
+@@ -573,7 +575,8 @@ fun KeyboardView(
+                 ?.let { base.copy(localeList = remember(it) { androidx.compose.ui.text.intl.LocaleList(it) }) } ?: base
+         },
+         LocalTextModeLabel provides when {
+-            page.textMainType() == MainType.HANDWRITING -> state.inputProfile.language.displayName
++            // 手写输入时打开符号页，返回键显示「手写」（顺便让符号页用中文标点表）。
++            page.textMainType() == MainType.HANDWRITING -> "手写"
+             textLayout is KeyboardLayoutState.English -> "ABC"
+             state.inputProfile.layout.kind == com.kingzcheung.xime.settings.LayoutKind.KANA_KEYPAD ||
+                 com.kingzcheung.xime.service.JapaneseTyping.usesKanaCase(state.currentSchemaId, false) -> "あいう"
+@@ -581,7 +584,7 @@ fun KeyboardView(
+         },
+         LocalKeyboardPunctuation provides if (state.isCalculatorMode &&
+             state.inputProfile.language != com.kingzcheung.xime.settings.InputLanguage.JAPANESE) null else KeyboardPunctuation(
+-            // 全角/半角只作用于中文与日文：英文键盘（含不开 ascii 的英文单词方案）的键面提示与上滑标点保持半角
++            // 全角/半角对中文、日文、英文一律生效；未切换到全角时英文键面与上滑标点仍是半角
+             full = punctuationFull,
+             japanese = state.inputProfile.language == com.kingzcheung.xime.settings.InputLanguage.JAPANESE,
+             chinese = !state.isAsciiMode && state.inputProfile.language.symbolsAsPrinted),
+@@ -1332,7 +1335,8 @@ fun KeyboardView(
+                 com.kingzcheung.xime.settings.InputScheme.ZHUYIN)
+         fun quickAction(id: String): ToolbarAction? {
+             val item = resolveToolbarButtonItem(id, state.toolbarPluginButtons) ?: return null
+-            val widthSwitch = if (state.isAsciiMode) null else state.schemaSwitches.firstOrNull { it.name == "full_shape" }
++            // 英文输入时工具栏全角/半角按键照常显示并可用（英文有独立的宽度选择）。
++            val widthSwitch = state.schemaSwitches.firstOrNull { it.name == "full_shape" }
+             val onClick: () -> Unit = when (item) {
+                 is ToolbarButtonItem.Builtin -> when (item.button) {
+                     ToolbarButton.EMOJI -> ({ viewModel.toggleOverlay(OverlayRoute.Emoji) })
+@@ -1410,7 +1414,7 @@ fun KeyboardView(
+                         if (quickToggles.incognito) SettingsPreferences.setIncognito(quickContext, false)
+                         else incognitoConfirm = true
+                     })
+-                    // 英文状态标点固定半角，入口不出现，避免“点了看不到变化，实际却改了状态”。
++                    // 英文输入也显示并允许切换全角/半角（使用英文独立的标点宽度）。
+                     ToolbarButton.FULL_SHAPE -> widthSwitch?.let { sw -> { callbacks.onToggleSchemaSwitch?.invoke(sw) } } ?: return null
+                     // 拼音、双拼、仓颉、注音共用一个简繁开关。
+                     ToolbarButton.TRADITIONAL -> if (traditionalSwitchApplies) ({
+@@ -1574,6 +1578,8 @@ fun KeyboardView(
+                 callbacks.onKeyPressDown?.invoke("standard")
+                 handwritingPending.select(index)?.let {
+                     callbacks.onCommitText?.invoke(it)
++                    // 手动点选手写候选后退出所有候选（含联想），候选栏彻底收起
++                    callbacks.onClearAllCandidates?.invoke()
+                     // 假名 / 字母边用边学：选中的字记成这次笔迹的新模板（英文新词前补的空格不算）
+                     com.kingzcheung.xime.handwriting.HandwritingTemplates.learnSelection(handwritingContext, it.trim())
+                     clearHandwriting()
+@@ -1608,7 +1614,8 @@ fun KeyboardView(
+                     com.kingzcheung.xime.settings.LayoutFeature.KEYBOARD_HANDWRITING, state.inputProfile)
+             // 键盘上用笔写字（支持中/英/日全键盘及英文 ASCII 模式）：仅主键盘可见且未打开工具面板/展开候选时启用，
+             // 工具栏、返回按钮与控制键不触发起笔（见 PenKeyboardInk）。
+-            val penInkLanguage = if (state.isAsciiMode) InputLanguage.ENGLISH else state.inputProfile.language
++            // 手写输入始终使用中文手写，英文/日语模式下用笔在键盘上写也按中文识别。
++            val penInkLanguage = InputLanguage.CHINESE
+             val penInkOn = inputPreferences.penKeyboardInk && StylusSeen.seen && keyboardInkSurfaceReady &&
+                 com.kingzcheung.xime.handwriting.HandwritingLanguages.supports(penInkLanguage) &&
+                 com.kingzcheung.xime.settings.LayoutFeatures.supports(
+@@ -1624,7 +1631,7 @@ fun KeyboardView(
+                 canStart = { !candidateState.value.isComposing },
+                 inkColor = com.kingzcheung.xime.handwriting.rememberHandwritingInk(keyboardBgColor),
+                 penColor = com.kingzcheung.xime.handwriting.rememberSPenInk(keyboardBgColor),
+-                language = if (penInkOn) penInkLanguage else InputLanguage.CHINESE,
++                language = InputLanguage.CHINESE,
+                 onNewCharacter = { handwritingPending.newInk() },
+                 pendingTail = { handwritingPending.tail() },
+                 onRecognition = { segments ->
+@@ -3269,7 +3276,8 @@ fun KeyboardView(
+                     MainType.HANDWRITING -> {
+                         HandwritingKeyboardLayout(
+                             floating = state.isFloatingMode,
+-                            language = state.inputProfile.language,
++                            // 手写板始终用中文手写，不受当前键盘语言影响
++                            language = InputLanguage.CHINESE,
+                             onUnsupportedExit = { viewModel.showOverlay(OverlayRoute.SchemaList) },
+                             unsupportedExitLabel = "选择输入方案",
+                             expanded = state.handwritingExpanded,
+diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/MenuBar.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/MenuBar.kt
+index ef495165f..f7531cd55 100644
+--- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/MenuBar.kt
++++ b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/MenuBar.kt
+@@ -103,7 +103,7 @@ data class MenuBarState(
+     val keyTextColor: Color = Color(0xFF202124),
+     val isFloatingMode: Boolean = false,
+     val schemaSwitches: List<SchemaSwitchUiState> = emptyList(),
+-    /** 英文（ASCII）模式下标点固定半角，全角／半角入口不适用。 */
++    /** 是否英文（ASCII）模式；全角／半角入口在英文态也照常显示可用。 */
+     val isAsciiMode: Boolean = false,
+ )
+ 
+diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/SymbolKeyboardLayout.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/SymbolKeyboardLayout.kt
+index 36868ce71..76b899ea4 100644
+--- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/SymbolKeyboardLayout.kt
++++ b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/SymbolKeyboardLayout.kt
+@@ -313,22 +313,27 @@ fun SymbolKeyboardLayout(
+             horizontalArrangement = Arrangement.Start,
+             verticalAlignment = Alignment.CenterVertically
+         ) {
+-            for (slot in com.kingzcheung.xime.keyboard.modeSlotOrder(LocalKeyboardInputPreferences.current.swapModeKeys)) {
+-                KeyboardModeKey(
+-                    slot = slot, page = KeyboardInputPage.SYMBOLS,
+-                    onKeyPress = { action -> if (action == "abc") onBack() else onNumber() },
+-                    onKeyPressDown = { action ->
+-                        if (onKeyPressDown != null) onKeyPressDown(action) else onHapticFeedback?.invoke()
+-                    },
+-                    backgroundColor = specialKeyBackgroundColor, textColor = specialKeyTextColor,
+-                    modifier = Modifier.weight(bottom.mode),
+-                    shadowEnabled = shadowEnabled, shadowElevation = shadowElevation,
+-                    shadowShapeRadius = shadowShapeRadius,
+-                )
++            // 从手写板进符号页时，底排左侧不放模式键，改为把「手写」返回键放在右下角回车左边。
++            val handwritingReturn = textLabel == "手写"
++            if (!handwritingReturn) {
++                for (slot in com.kingzcheung.xime.keyboard.modeSlotOrder(LocalKeyboardInputPreferences.current.swapModeKeys)) {
++                    KeyboardModeKey(
++                        slot = slot, page = KeyboardInputPage.SYMBOLS,
++                        onKeyPress = { action -> if (action == "abc") onBack() else onNumber() },
++                        onKeyPressDown = { action ->
++                            if (onKeyPressDown != null) onKeyPressDown(action) else onHapticFeedback?.invoke()
++                        },
++                        backgroundColor = specialKeyBackgroundColor, textColor = specialKeyTextColor,
++                        modifier = Modifier.weight(bottom.mode),
++                        shadowEnabled = shadowEnabled, shadowElevation = shadowElevation,
++                        shadowShapeRadius = shadowShapeRadius,
++                    )
++                }
+             }
+             BoxWithConstraints(
+                 modifier = Modifier
+-                    .weight(bottom.total - 2 * bottom.mode - bottom.enter)
++                    .weight(if (handwritingReturn) bottom.total - bottom.mode - bottom.enter
++                        else bottom.total - 2 * bottom.mode - bottom.enter)
+                     .fillMaxHeight()
+                     .testTag("symbol-category-strip"),
+                 contentAlignment = Alignment.CenterStart,
+@@ -402,6 +407,21 @@ fun SymbolKeyboardLayout(
+                 }
+             }
+ 
++            // 手写输入时右下角第一个按键显示「手写」，点它回到手写板。
++            if (handwritingReturn) {
++                KeyButton(
++                    text = "手写",
++                    fontSize = 16.sp,
++                    onClick = onBack,
++                    onPress = { if (onKeyPressDown != null) onKeyPressDown("mode_change") else onHapticFeedback?.invoke() },
++                    backgroundColor = specialKeyBackgroundColor,
++                    textColor = specialKeyTextColor,
++                    modifier = Modifier.weight(bottom.mode).testTag("symbol-handwriting"),
++                    shadowEnabled = shadowEnabled,
++                    shadowElevation = shadowElevation,
++                    shadowShapeRadius = shadowShapeRadius,
++                )
++            }
+             // 回车在右下角，同 26 键（他 12-04：删除、回车位置和普通键盘不一致，反应不过来）。
+             ActionKeyButton(
+                 text = enterKeyText,
+diff --git a/app/src/main/java/com/kingzcheung/xime/ui/settings/HandwritingTrainingScreen.kt b/app/src/main/java/com/kingzcheung/xime/ui/settings/HandwritingTrainingScreen.kt
+index 6fe7810b3..3722f7929 100644
+--- a/app/src/main/java/com/kingzcheung/xime/ui/settings/HandwritingTrainingScreen.kt
++++ b/app/src/main/java/com/kingzcheung/xime/ui/settings/HandwritingTrainingScreen.kt
+@@ -111,7 +111,6 @@ import com.kingzcheung.xime.handwriting.training.FormulaGenerator
+ import com.kingzcheung.xime.handwriting.training.HandwritingContribution
+ import com.kingzcheung.xime.handwriting.training.PromptBankFile
+ import com.kingzcheung.xime.handwriting.training.TrainingBank
+-import com.kingzcheung.xime.handwriting.training.FormulaCsvParser
+ import com.kingzcheung.xime.handwriting.HandwritingEngine
+ import com.kingzcheung.xime.handwriting.HandwritingTemplates
+ import com.kingzcheung.xime.handwriting.PenEraser
+@@ -217,7 +216,6 @@ class HandwritingTrainingViewModel @JvmOverloads constructor(
+         runCatching { HandwritingContribution.prompts(app) }
+             .getOrElse { e -> Log.w(TRAINING_TAG, "load contribute prompts failed", e); emptyList() }
+     }
+-    private var formulaBank: List<TrainingPrompt> = emptyList()
+     private val assetBanks = java.util.concurrent.ConcurrentHashMap<PromptBankFile, List<TrainingPrompt>>()
+ 
+     private val _state = MutableStateFlow(TrainingUiState())
+@@ -239,15 +237,14 @@ class HandwritingTrainingViewModel @JvmOverloads constructor(
+ 
+     init {
+         viewModelScope.launch {
+-            val (bank, counts) = withContext(Dispatchers.IO) {
++            val counts = withContext(Dispatchers.IO) {
+                 // 早先字母、符号题也会被判错记进来，现在只留汉字
+                 // 读写不了（存储写满、文件坏了）时照样能打开这一页，只是数不出已有的样本
+                 runCatching { misses = store.retainMisses { enforcesCheck(it.prompt) } }
+                     .onFailure { Log.w(TRAINING_TAG, "read misses failed", it) }
+-                store.loadFormulaBank() to runCatching { store.countsByPrompt() }
++                runCatching { store.countsByPrompt() }
+                     .onFailure { Log.w(TRAINING_TAG, "count samples failed", it) }.getOrDefault(emptyMap())
+             }
+-            formulaBank = bank
+             _state.update {
+                 it.copy(counts = counts, personalModel = personalModelState(),
+                     uploaded = if (contribute) HandwritingContribution.uploadedCount(app) else 0)
+@@ -273,13 +270,12 @@ class HandwritingTrainingViewModel @JvmOverloads constructor(
+         TrainingBank.Kana -> BuiltinTrainingPrompts.prompts(TrainingPromptType.Kana)
+         TrainingBank.Latin -> BuiltinTrainingPrompts.prompts(TrainingPromptType.Latin)
+         TrainingBank.Symbol -> BuiltinTrainingPrompts.prompts(TrainingPromptType.Symbol)
+-        TrainingBank.MathFormula -> mixImported(assetBanks[PromptBankFile.Math].orEmpty(), formulaBank)
++        TrainingBank.MathFormula -> assetBanks[PromptBankFile.Math].orEmpty()
+         // 日语只出单词和语法点：整句太长，而且没有日语手写模型，单字认不了的话整句也用不上
+         TrainingBank.Japanese -> assetBanks[PromptBankFile.Japanese].orEmpty().filter { !it.long && it.kind != "sentence" }
+         TrainingBank.English, TrainingBank.Chinese -> assetBanks[assetFor(bank)].orEmpty()
+         TrainingBank.Missed -> misses.map { it.prompt.copy(hint = "认错 ${it.misses} 次，上次认成「${it.lastWrong}」") }
+         TrainingBank.RandomFormula -> randomFormulas
+-        TrainingBank.ImportedFormula -> formulaBank
+         TrainingBank.Contribute -> contributeChoicePrompts()
+         TrainingBank.Text -> textPrompts(store.textBank)
+     }
+@@ -306,19 +302,6 @@ class HandwritingTrainingViewModel @JvmOverloads constructor(
+         }
+     }
+ 
+-    /** 自己导入的公式穿插进真实公式里：每 4 题出 1 道导入题，导入题出完后全是题库里的。 */
+-    private fun mixImported(math: List<TrainingPrompt>, imported: List<TrainingPrompt>): List<TrainingPrompt> {
+-        if (imported.isEmpty()) return math
+-        if (math.isEmpty()) return imported
+-        val out = ArrayList<TrainingPrompt>(math.size + imported.size)
+-        var m = 0
+-        var i = 0
+-        while (m < math.size || i < imported.size) {
+-            if (i < imported.size && (out.size % 4 == 0 || m >= math.size)) out += imported[i++] else out += math[m++]
+-        }
+-        return out
+-    }
+-
+     /** 切换题库；外置大题库第一次用到时才从文件读入（英语约 4 MB），读完前显示加载中。没放题库文件时为空。 */
+     fun selectBank(bank: TrainingBank) {
+         store.currentBank = bank
+@@ -608,41 +591,6 @@ class HandwritingTrainingViewModel @JvmOverloads constructor(
+         }))
+     }
+ 
+-    fun importFormulaCsv(uri: Uri) {
+-        viewModelScope.launch {
+-            try {
+-                val app = getApplication<android.app.Application>()
+-                val (result, merged) = withContext(Dispatchers.IO) {
+-                    val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+-                        ?: throw IllegalStateException("无法读取文件")
+-                    val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "import.csv"
+-                    val parsed = FormulaCsvParser.parse(bytes, name)
+-                    parsed to (if (parsed.prompts.isEmpty()) null else store.mergeFormulaBank(name, parsed.prompts))
+-                }
+-                merged?.let { formulaBank = it }
+-                if (result.prompts.isEmpty()) {
+-                    _events.emit(TrainingEvent.Message("没有读到公式，请确认是 file_name,LaTeX 两列的 CSV"))
+-                    return@launch
+-                }
+-                selectBank(TrainingBank.MathFormula)
+-                val extra = buildList {
+-                    if (result.repairedRows > 0) add("${result.repairedRows} 条有坏字节已修复")
+-                    if (result.skippedRows > 0) add("${result.skippedRows} 行跳过")
+-                }.joinToString("，")
+-                _events.emit(
+-                    TrainingEvent.Message(
+-                        "已导入 ${result.prompts.size} 道公式题" + (if (extra.isEmpty()) "" else "($extra)") +
+-                            "，导入题库共 ${formulaBank.size} 道"
+-                    )
+-                )
+-            } catch (e: Exception) {
+-                Log.e(TRAINING_TAG, "import csv failed", e)
+-                FileLogger.e(TRAINING_TAG, "import csv failed", e)
+-                _events.emit(TrainingEvent.Message("导入失败：${e.message}"))
+-            }
+-        }
+-    }
+-
+     /** 导入题库文件（math_formulas.tsv / japanese.tsv / english.tsv / chinese_chars.tsv），可多选；按文件名放进外置题库目录。 */
+     fun importBankFiles(uris: List<Uri>) {
+         viewModelScope.launch {
+@@ -776,10 +724,9 @@ class HandwritingTrainingViewModel @JvmOverloads constructor(
+         }
+     }
+ 
+-    /** 外置题库没装（题库文件不在、也没导入过公式）：菜单里标出来。 */
++    /** 外置题库没装（题库文件不在）：菜单里标出来。 */
+     fun bankMissing(bank: TrainingBank): Boolean {
+         val asset = assetFor(bank) ?: return false
+-        if (bank == TrainingBank.MathFormula && formulaBank.isNotEmpty()) return false
+         if (!assetBanks[asset].isNullOrEmpty()) return false
+         return !java.io.File(PromptBankFile.dir(getApplication()), asset.fileName).isFile
+     }
+@@ -912,9 +859,6 @@ private fun HandwritingTrainingBody(
+         sampleStartUptime = -1L
+     }
+ 
+-    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+-        if (uri != null) viewModel.importFormulaCsv(uri)
+-    }
+     val bankLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+         if (uris.isNotEmpty()) viewModel.importBankFiles(uris)
+     }
+@@ -1026,10 +970,6 @@ private fun HandwritingTrainingBody(
+                                 onClick = { moreMenu = false; viewModel.removeCurrentSamples() },
+                             )
+                         }
+-                        CompactMenuRow(
+-                            label = "导入公式题库(CSV)", icon = Icons.Filled.FileOpen,
+-                            onClick = { moreMenu = false; importLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*")) },
+-                        )
+                         CompactMenuRow(
+                             label = "导入题库文件(.tsv)", icon = Icons.Filled.FileOpen,
+                             onClick = { moreMenu = false; bankLauncher.launch(arrayOf("*/*")) },
+@@ -1088,15 +1028,6 @@ private fun HandwritingTrainingBody(
+             ) {
+                 when {
+                     state.loading -> Text("正在载入题库…", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+-                    prompt == null && state.bank == TrainingBank.ImportedFormula -> Column(
+-                        horizontalAlignment = Alignment.CenterHorizontally,
+-                    ) {
+-                        Text("还没有导入公式题库", fontSize = 16.sp)
+-                        Spacer(Modifier.height(6.dp))
+-                        OutlinedButton(onClick = {
+-                            importLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+-                        }) { Text("导入 CSV(file_name,LaTeX)") }
+-                    }
+                     prompt == null && state.bank.isExternal() -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                         Text("未安装此题库", fontSize = 16.sp)
+                         Text(
+diff --git a/app/src/main/java/com/kingzcheung/xime/ui/settings/LanguageSettingsScreen.kt b/app/src/main/java/com/kingzcheung/xime/ui/settings/LanguageSettingsScreen.kt
+index 679e3b3b2..f4d4ef123 100644
+--- a/app/src/main/java/com/kingzcheung/xime/ui/settings/LanguageSettingsScreen.kt
++++ b/app/src/main/java/com/kingzcheung/xime/ui/settings/LanguageSettingsScreen.kt
+@@ -19,7 +19,6 @@ import androidx.compose.material.icons.filled.ExpandLess
+ import androidx.compose.material3.*
+ import com.kingzcheung.xime.ui.i18n.Text
+ import androidx.compose.runtime.*
+-import androidx.compose.runtime.saveable.rememberSaveable
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.platform.LocalContext
+@@ -47,13 +46,11 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
+     onBack: () -> Unit) {
+     val context = LocalContext.current
+     val scope = rememberCoroutineScope()
+-    var languages by remember { mutableStateOf(LanguagePreferences.enabled(context)) }
++    var languages by remember { mutableStateOf(enabledSupportedLanguages(context)) }
+     var orderedLanguages by remember { mutableStateOf(InputModes.languageOrder(context)) }
+     var customLayoutCount by remember { mutableIntStateOf(0) }
+     var saving by remember { mutableStateOf(false) }
+     var expandedLanguage by remember { mutableStateOf<InputLanguage?>(orderedLanguages.firstOrNull()) }
+-    // 没开的西、德、法、意、俄、韩语默认收在「更多语言」里（用户 11-08：一般人用不着这么多）。
+-    var moreLanguagesOpen by rememberSaveable { mutableStateOf(false) }
+     var message by remember { mutableStateOf("") }
+     val profilesModel: com.kingzcheung.xime.viewmodel.SchemaSettingsViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
+     val profilesState by profilesModel.uiState.collectAsState()
+@@ -69,7 +66,7 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
+         orderedLanguages = InputModes.languageOrder(context)
+     }
+     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+-        languages = LanguagePreferences.enabled(context)
++        languages = enabledSupportedLanguages(context)
+         orderedLanguages = InputModes.languageOrder(context)
+         profilesModel.refresh()
+         remembered = InputModes.rememberedModes(context)
+@@ -86,7 +83,7 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
+         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+             if (key == LanguagePreferences.SCHEMAS_READY_KEY || key == com.kingzcheung.xime.rime.RimeConfigHelper.DEPLOYMENT_REVISION ||
+                 key == LanguagePreferences.KEY) {
+-                languages = LanguagePreferences.enabled(context)
++                languages = enabledSupportedLanguages(context)
+                 orderedLanguages = InputModes.languageOrder(context)
+                 profilesModel.refresh()
+                 remembered = InputModes.rememberedModes(context)
+@@ -107,11 +104,7 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
+             // 拖动顺序要等下一帧才跟上开关：刚关掉的语言还在 dragOrder.order 里，又出现在未启用那段，
+             // 同一个 key 出现两次，LazyColumn 直接崩溃、设置页重开（11-02 关西班牙语）。这里只认当前真启用的。
+             val rows = languageRows(dragOrder.order + orderedLanguages.map { it.id }, languages)
+-            items(languageListRows(rows, languages, moreLanguagesOpen), key = { it }) { id ->
+-                if (id == MORE_LANGUAGES_ROW) {
+-                    MoreLanguagesRow(foldedLanguages(rows, languages), moreLanguagesOpen) { moreLanguagesOpen = !moreLanguagesOpen }
+-                    return@items
+-                }
++            items(rows, key = { it }) { id ->
+                 val language = InputLanguage.entries.first { it.id == id }
+                 val checked = language in languages
+                 val canChange = language != InputLanguage.ENGLISH && !saving
+@@ -145,7 +138,7 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
+                                     saving = true
+                                     try {
+                                         withContext(Dispatchers.IO) { LanguagePreferences.save(context, language, enabled) }
+-                                        languages = LanguagePreferences.enabled(context)
++                                        languages = enabledSupportedLanguages(context)
+                                         orderedLanguages = InputModes.languageOrder(context)
+                                         profilesModel.refresh()
+                                         remembered = InputModes.rememberedModes(context)
+@@ -247,7 +240,7 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
+                     SchemaLanguageDialog(target, onChosen = { language ->
+                         picking = null
+                         profilesModel.setSchemaLanguage(target.schemaId, language) {
+-                            languages = LanguagePreferences.enabled(context)
++                            languages = enabledSupportedLanguages(context)
+                             orderedLanguages = InputModes.languageOrder(context)
+                             message = if (language == null) "已改回未标注语言" else "已设置为${language.displayName}，下次切换到此方案时生效"
+                         }
+@@ -278,38 +271,13 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
+     }
+ }
+ 
+-internal const val MORE_LANGUAGES_ROW = "more-languages"
+-
+-/** 收进「更多语言」的：没开启的字母类语言（西、德、法、意、俄、韩语）。开着的、中文、日语照常列出。 */
+-internal fun foldedLanguages(rows: List<String>, enabled: Set<InputLanguage>): List<String> =
+-    rows.filter { id -> enabled.none { it.id == id } && InputLanguage.fromId(id)?.let { LetterLanguage.of(it) } != null }
+-
+-/** 实际列出的行：收起时只到「更多语言」那一行，展开时它下面接着列这些语言。 */
+-internal fun languageListRows(rows: List<String>, enabled: Set<InputLanguage>, moreOpen: Boolean): List<String> {
+-    val folded = foldedLanguages(rows, enabled)
+-    if (folded.isEmpty()) return rows
+-    return rows.filterNot { it in folded } + MORE_LANGUAGES_ROW + (if (moreOpen) folded else emptyList())
+-}
+-
+-@Composable
+-private fun MoreLanguagesRow(folded: List<String>, open: Boolean, onToggle: () -> Unit) {
+-    val names = folded.mapNotNull { InputLanguage.fromId(it)?.displayName }.joinToString("、")
+-    Surface(modifier = Modifier.fillMaxWidth().testTag("language-more"), shape = RoundedCornerShape(12.dp),
+-        color = MaterialTheme.colorScheme.surfaceContainerLow) {
+-        Row(Modifier.fillMaxWidth().visualMaterial(VisualStyles.current, 12.dp, level = MaterialLevel.RAISED)
+-            .heightIn(min = 72.dp).clickable(onClick = onToggle).padding(16.dp),
+-            verticalAlignment = Alignment.CenterVertically) {
+-            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+-                Text("更多语言", style = MaterialTheme.typography.titleMedium)
+-                Text(names, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+-            }
+-            Icon(if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore, if (open) "收起更多语言" else "展开更多语言")
+-        }
+-    }
+-}
+-
+ /** 语言卡片的顺序：启用的按拖动顺序，后面是没启用的；每种语言只出现一次（LazyColumn 的 key 不能重复）。 */
+ internal fun languageRows(enabledOrder: List<String>, enabled: Set<InputLanguage>): List<String> {
+-    val head = enabledOrder.distinct().filter { id -> enabled.any { it.id == id } }
++    val supportedIds = InputLanguage.supported.map { it.id }.toSet()
++    val head = enabledOrder.distinct().filter { id -> id in supportedIds && enabled.any { it.id == id } }
+     return head + InputLanguage.supported.map { it.id }.filterNot { it in head }
+ }
++
++/** 升级前保存的旧偏好里可能还有日语/西语等，页面只看当前受支持的语言，避免旧偏好把入口带回来。 */
++private fun enabledSupportedLanguages(context: android.content.Context): Set<InputLanguage> =
++    LanguagePreferences.enabled(context).intersect(InputLanguage.supported.toSet())
+diff --git a/app/src/main/java/com/kingzcheung/xime/ui/settings/MarketHubScreen.kt b/app/src/main/java/com/kingzcheung/xime/ui/settings/MarketHubScreen.kt
+index e6351ddc1..2ef5352de 100644
+--- a/app/src/main/java/com/kingzcheung/xime/ui/settings/MarketHubScreen.kt
++++ b/app/src/main/java/com/kingzcheung/xime/ui/settings/MarketHubScreen.kt
+@@ -110,12 +110,12 @@ import com.kingzcheung.xime.viewmodel.SchemaMarketViewModel
+  * 扩展：方案、模型、插件的统一入口，三页左右滑动。
+  * 右上角按当前页进入对应的本地管理。
+  *
+- * 每页放什么按「它是什么」分，同一类只放一页（他 12-14：西班牙语词表在模型、日语在插件，找不到）：
++ * 每页放什么按「它是什么」分，同一类只放一页：
+  * - 方案：同一种语言的另一种打法（五笔、仓颉、导入的 Rime 方案）。
+- * - 模型：要下载的数据。某种语言打字要的数据（补全词表、词库、转换引擎、手写模板）一律在「语言」一栏，
+- *   登记在 [com.kingzcheung.xime.settings.LanguagePacks]。
++ * - 模型：要下载的数据；日语包、多语言语音、英日翻译和各字母语言补全词表不在扩展中展示，
++ *   由 ModelManagementViewModel 的隐藏模型集合过滤，目录和运行时逻辑仍保留。
+  * - 插件：额外的功能（AI 改写、翻译、字幕…），有自己的按钮或界面。语言不是插件：开关语言只在「语言与方案」。
+- * LanguagePackPlacementTest 把关，放错页测试就不过。
++ * LanguagePackPlacementTest 把关目录登记，放错页测试就不过。
+  */
+ @OptIn(ExperimentalMaterial3Api::class)
+ @Composable
+@@ -491,8 +491,6 @@ private fun ModelsMarketTab(
+     val categories = listOf(
+         null to "全部",
+         ModelCategory.CANDIDATE to "候选增强",
+-        // 各语言打字要下载的东西（西班牙语等补全词表、日语词库和转换引擎）都在这一栏（他 12-14：同一类只放一个地方）。
+-        ModelCategory.LANGUAGE to "语言",
+         ModelCategory.HANDWRITING to "手写",
+         ModelCategory.ASR to "语音",
+         ModelCategory.SPEAKER to "声纹",
+diff --git a/app/src/main/java/com/kingzcheung/xime/viewmodel/ModelManagementViewModel.kt b/app/src/main/java/com/kingzcheung/xime/viewmodel/ModelManagementViewModel.kt
+index 38e979d7f..f72a6e899 100644
+--- a/app/src/main/java/com/kingzcheung/xime/viewmodel/ModelManagementViewModel.kt
++++ b/app/src/main/java/com/kingzcheung/xime/viewmodel/ModelManagementViewModel.kt
+@@ -73,12 +73,31 @@ data class ModelManagementUiState(
+     /** 商店里按分类过滤后的模型列表；已全部退役的条目不再提供下载（已下载的仍在模型管理里可删）。 */
+     val filteredModels: List<ModelItemState>
+         get() = models.filter { it.model.downloadableVersions.isNotEmpty() &&
++            it.model.id !in HIDDEN_EXTENSION_MODEL_IDS &&
+             (selectedCategory == null || it.model.category == selectedCategory) }
+ }
+ 
+ /** 获取 [modelId] 前要替换的认不出版本的文件 [files]；[version] 为空时装默认版本。 */
+ data class PendingReplace(val modelId: String, val modelName: String, val files: List<String>, val version: ModelVersion?)
+ 
++/**
++ * 扩展（模型市场 / 本地模型）里不再展示的模型：
++ * 日语语音（轻量/原版）、日语手写/词库/转换引擎、多语言语音、英日/日英离线翻译，
++ * 以及西班牙语、德语、法语、意大利语、葡萄牙语、俄语、韩语、越南语、马来语等补全词表。
++ * 只过滤扩展列表，模型目录与已装引擎照常保留，不影响语音、翻译等既有功能。
++ */
++private val HIDDEN_EXTENSION_MODEL_IDS: Set<String> = buildSet {
++    add(com.kingzcheung.xime.speech.SpeechModelCatalog.ZIPFORMER_JA_INT8)
++    add(com.kingzcheung.xime.speech.SpeechModelCatalog.ZIPFORMER_JA)
++    add(com.kingzcheung.xime.speech.SpeechModelCatalog.SENSEVOICE)
++    add(com.kingzcheung.xime.model.BuiltinModelCatalog.JAPANESE_HANDWRITING)
++    add(com.kingzcheung.xime.model.BuiltinModelCatalog.JAPANESE_DICTIONARY)
++    add(com.kingzcheung.xime.model.BuiltinModelCatalog.JAPANESE_ENGINE)
++    add("translate-en-ja")
++    add("translate-ja-en")
++    addAll(com.kingzcheung.xime.settings.LetterLanguage.entries.mapNotNull { it.wordsModel })
++}
++
+ class ModelManagementViewModel(application: Application) : AndroidViewModel(application) {
+     private val context = application.applicationContext
+ 
+@@ -116,7 +135,7 @@ class ModelManagementViewModel(application: Application) : AndroidViewModel(appl
+     private suspend fun loadModels() {
+         // 安装包里本来就有的拍照识别引擎、日语词库和引擎（带模型的安装包）不列出来。
+         val packaged = withContext(Dispatchers.IO) { com.kingzcheung.xime.model.packagedPacks(context) }
+-        val allModels = ModelManager.getAllModels().filterNot { it.id in packaged }
++        val allModels = ModelManager.getAllModels().filterNot { it.id in packaged || it.id in HIDDEN_EXTENSION_MODEL_IDS }
+         val versions = withContext(Dispatchers.IO) {
+             MarketVersionStore.getAllModelVersions(context)
+         }
+diff --git a/app/src/test/java/com/kingzcheung/xime/handwriting/HandwritingLanguagesTest.kt b/app/src/test/java/com/kingzcheung/xime/handwriting/HandwritingLanguagesTest.kt
+index 4131efe8c..eb6f410ea 100644
+--- a/app/src/test/java/com/kingzcheung/xime/handwriting/HandwritingLanguagesTest.kt
++++ b/app/src/test/java/com/kingzcheung/xime/handwriting/HandwritingLanguagesTest.kt
+@@ -8,14 +8,12 @@ import org.mockito.kotlin.mock
+ import org.mockito.kotlin.verifyNoInteractions
+ 
+ class HandwritingLanguagesTest {
+-    /** 中文、英文、日语都由内置汉字手写模型服务，不需要公式模型；只有未标注语言的方案不能手写。 */
+-    @Test fun everyKeyboardLanguageHasARecognizerBackedByTheBuiltinModel() {
+-        for (language in listOf(InputLanguage.CHINESE, InputLanguage.ENGLISH, InputLanguage.JAPANESE)) {
++    /** 手写输入始终使用中文手写：任何语言都映射到中文识别。 */
++    @Test fun handwritingAlwaysUsesChineseRecognition() {
++        for (language in InputLanguage.entries) {
+             assertTrue(language.name, HandwritingLanguages.supports(language))
+-            assertEquals(language, HandwritingLanguages.recognitionLanguageForKeyboard(language))
++            assertEquals(InputLanguage.CHINESE, HandwritingLanguages.recognitionLanguageForKeyboard(language))
+         }
+-        assertFalse(HandwritingLanguages.supports(InputLanguage.UNSPECIFIED))
+-        assertNull(HandwritingLanguages.recognitionLanguageForKeyboard(InputLanguage.UNSPECIFIED))
+     }
+ 
+     @Test fun kanaTemplatesNeedOnlyTheBuiltinModelWhileLetterTemplatesNeedTheFormulaModel() {
+@@ -41,10 +39,9 @@ class HandwritingLanguagesTest {
+     }
+ 
+     @Test fun switchingLanguageKeepsHandwritingWhenTheNewLanguageCanBeHandwritten() {
+-        for (language in listOf(InputLanguage.CHINESE, InputLanguage.ENGLISH, InputLanguage.JAPANESE))
++        for (language in listOf(InputLanguage.CHINESE, InputLanguage.ENGLISH, InputLanguage.JAPANESE, InputLanguage.UNSPECIFIED))
+             assertTrue(language.name, HandwritingLanguages.keepsHandwritingOnSwitch(language, hasBuiltinModel = true))
+         assertFalse(HandwritingLanguages.keepsHandwritingOnSwitch(InputLanguage.JAPANESE, hasBuiltinModel = false))
+-        assertFalse(HandwritingLanguages.keepsHandwritingOnSwitch(InputLanguage.UNSPECIFIED, hasBuiltinModel = true))
+     }
+ 
+     @Test fun missingMetadataIsDistinctFromAnUnsupportedKnownLanguage() {
+diff --git a/app/src/test/java/com/kingzcheung/xime/handwriting/training/HandwritingTrainingTest.kt b/app/src/test/java/com/kingzcheung/xime/handwriting/training/HandwritingTrainingTest.kt
+index 1682b7788..97dc30052 100644
+--- a/app/src/test/java/com/kingzcheung/xime/handwriting/training/HandwritingTrainingTest.kt
++++ b/app/src/test/java/com/kingzcheung/xime/handwriting/training/HandwritingTrainingTest.kt
+@@ -8,27 +8,6 @@ import org.junit.Test
+ 
+ class HandwritingTrainingTest {
+ 
+-    @Test fun csvParsesQuotedFieldsStripsDelimitersAndRepairsBadBytes() {
+-        val csv = "file_name,LaTeX\r\n" +
+-            "1.jpg,\$\$a^3+b^3\$\$\r\n" +
+-            "2.jpg,\"\$\$M_0(x_0,y_0)\$\$\"\r\n" +
+-            "3.jpg,\"\$\$\\text{\"\"q\"\"}\$\$\"\r\n"
+-        val bytes = csv.toByteArray(Charsets.UTF_8) +
+-            "4.jpg,\$\$\\text{n".toByteArray() + byteArrayOf(0x82.toByte(), 0x80.toByte()) + "}=1\$\$\r\n".toByteArray()
+-        val result = FormulaCsvParser.parse(bytes, "annotations.csv")
+-        assertEquals(listOf("a^3+b^3", "M_0(x_0,y_0)", "\\text{\"q\"}", "\\text{n}=1"), result.prompts.map { it.label })
+-        assertEquals(1, result.repairedRows)
+-        assertTrue(result.prompts.last().repaired)
+-        assertFalse(result.prompts.first().repaired)
+-        assertEquals("annotations.csv:2.jpg", result.prompts[1].source)
+-        assertEquals(result.prompts.size, result.prompts.map { it.id }.toSet().size)
+-    }
+-
+-    @Test fun duplicateFileNamesGetDistinctIds() {
+-        val result = FormulaCsvParser.parse("file_name,LaTeX\nx.jpg,a\nx.jpg,b\n".toByteArray(), "c.csv")
+-        assertEquals(2, result.prompts.map { it.id }.toSet().size)
+-    }
+-
+     @Test fun builtinBanksAreNonEmptyAndUnique() {
+         for (type in listOf(TrainingPromptType.Kana, TrainingPromptType.Latin, TrainingPromptType.Symbol)) {
+             val prompts = BuiltinTrainingPrompts.prompts(type)
+diff --git a/app/src/test/java/com/kingzcheung/xime/settings/InputModesTest.kt b/app/src/test/java/com/kingzcheung/xime/settings/InputModesTest.kt
+index 16abcdf27..effd9c32f 100644
+--- a/app/src/test/java/com/kingzcheung/xime/settings/InputModesTest.kt
++++ b/app/src/test/java/com/kingzcheung/xime/settings/InputModesTest.kt
+@@ -101,16 +101,16 @@ class InputModesTest {
+         assertEquals(modes, InputModes.available(modes))
+     }
+ 
+-    /** 用户 11-19：有的页面日语排在英语上面。各页列语言用同一个先后：拖过的顺序优先，没排过的是中文、英文、日语。 */
++    /** 只列中文、英文：各页列语言用同一个先后，拖过的顺序优先。 */
+     @Test fun everyLanguageListSharesOneOrder() {
+         val zh = InputLanguage.CHINESE; val en = InputLanguage.ENGLISH; val ja = InputLanguage.JAPANESE
+-        assertEquals(listOf(zh, en, ja), InputLanguage.supported.take(3))
+-        assertEquals(listOf(zh, en, ja, InputLanguage.KOREAN), InputLanguage.speech)
++        assertEquals(listOf(zh, en), InputLanguage.supported)
++        assertEquals(listOf(zh, en), InputLanguage.speech)
+         val fresh = InputModes.languageRank(emptyList())
+         assertEquals(listOf(zh, en, ja, InputLanguage.SPANISH, InputLanguage.UNSPECIFIED),
+             listOf(InputLanguage.UNSPECIFIED, ja, InputLanguage.SPANISH, en, zh).sortedBy(fresh))
+         val dragged = InputModes.languageRank(listOf("ja", "zh"))
+         assertEquals(listOf(ja, zh, en), listOf(en, zh, ja).sortedBy(dragged))
+-        assertEquals(listOf("中文", "英文", "日语"), InputModes.languageChoices(modes, "rime_ice", emptyMap()).map { it.name })
++        assertEquals(listOf("中文", "英文"), InputModes.languageChoices(modes, "rime_ice", emptyMap()).map { it.name })
+     }
+ }
+diff --git a/app/src/test/java/com/kingzcheung/xime/settings/LetterLanguagesTest.kt b/app/src/test/java/com/kingzcheung/xime/settings/LetterLanguagesTest.kt
+index 107be4686..93d1db764 100644
+--- a/app/src/test/java/com/kingzcheung/xime/settings/LetterLanguagesTest.kt
++++ b/app/src/test/java/com/kingzcheung/xime/settings/LetterLanguagesTest.kt
+@@ -53,13 +53,12 @@ class LetterLanguagesTest {
+     @Test fun `offered off by default with no speech recognizer`() {
+         val fresh = setOf(InputLanguage.CHINESE, InputLanguage.ENGLISH)
+         for (letters in LetterLanguage.entries) {
+-            assertTrue(letters.language in InputLanguage.supported)
+-            // 韩语有 SenseVoice（#453），其余字母语言没有识别器。
+-            assertEquals(letters == LetterLanguage.KOREAN, letters.language in InputLanguage.speech)
++            assertFalse(letters.language in InputLanguage.supported)
++            assertFalse(letters.language in InputLanguage.speech)
+             assertEquals(fresh + letters.language, LanguagePreferences.withSchemaLanguage(fresh, letters.schemaId))
+             assertFalse(letters.schemaId in CyimeInputDefaults.recommended)
+         }
+-        assertEquals(listOf(InputLanguage.CHINESE, InputLanguage.ENGLISH, InputLanguage.JAPANESE, InputLanguage.KOREAN), InputLanguage.speech)
++        assertEquals(listOf(InputLanguage.CHINESE, InputLanguage.ENGLISH), InputLanguage.speech)
+     }
+ 
+     @Test fun `schemas are bundled and only mark the language`() {
+diff --git a/app/src/test/java/com/kingzcheung/xime/ui/settings/JapaneseSettingsVisibilityTest.kt b/app/src/test/java/com/kingzcheung/xime/ui/settings/JapaneseSettingsVisibilityTest.kt
+index b36519d75..cc18cff58 100644
+--- a/app/src/test/java/com/kingzcheung/xime/ui/settings/JapaneseSettingsVisibilityTest.kt
++++ b/app/src/test/java/com/kingzcheung/xime/ui/settings/JapaneseSettingsVisibilityTest.kt
+@@ -19,12 +19,11 @@ import org.robolectric.annotation.Config
+ class JapaneseSettingsVisibilityTest {
+     private val ctx get() = ApplicationProvider.getApplicationContext<Context>()
+ 
+-    @Test fun japaneseCountsAsOnOnlyWhenTurnedOnInTheLanguageList() {
+-        // 新装：中文、英文。
++    @Test fun japaneseIsNeverOnWhenUnsupported() {
+         assertFalse(LanguagePreferences.japaneseOn(ctx))
+         SettingsPreferences.getPrefsPublic(ctx).edit()
+             .putStringSet(LanguagePreferences.KEY, setOf("zh", InputLanguage.JAPANESE.id)).commit()
+-        assertTrue(LanguagePreferences.japaneseOn(ctx))
++        assertFalse(LanguagePreferences.japaneseOn(ctx))
+         SettingsPreferences.getPrefsPublic(ctx).edit().putStringSet(LanguagePreferences.KEY, setOf("zh", "es")).commit()
+         assertFalse(LanguagePreferences.japaneseOn(ctx))
+     }
+diff --git a/app/src/test/java/com/kingzcheung/xime/ui/settings/LanguageRowsTest.kt b/app/src/test/java/com/kingzcheung/xime/ui/settings/LanguageRowsTest.kt
+index 2173701b0..eadd50319 100644
+--- a/app/src/test/java/com/kingzcheung/xime/ui/settings/LanguageRowsTest.kt
++++ b/app/src/test/java/com/kingzcheung/xime/ui/settings/LanguageRowsTest.kt
+@@ -8,55 +8,24 @@ class LanguageRowsTest {
+     private val all = InputLanguage.supported.map { it.id }
+ 
+     @Test
+-    fun justTurnedOffLanguageAppearsOnce() {
+-        // 关掉西班牙语后的那一帧：拖动顺序还没更新，仍含 es。
+-        val staleOrder = listOf("zh", "en", "es", "de")
+-        val enabled = setOf(InputLanguage.CHINESE, InputLanguage.ENGLISH, InputLanguage.GERMAN, InputLanguage.UNSPECIFIED)
+-        val rows = languageRows(staleOrder, enabled)
+-        assertEquals(rows.distinct(), rows)
+-        assertEquals(all.toSet(), rows.toSet())
+-        assertEquals(listOf("zh", "en", "de"), rows.take(3))
+-    }
+-
+-    @Test
+-    fun everyLanguageTurnedOffOneByOneStaysUnique() {
+-        val order = listOf("zh", "ja", "en", "es", "de", "fr", "it", "pt", "ru", "ko", "vi", "ms").filter { it in all }
+-        order.filter { it != "en" }.forEach { off ->
+-            val enabled = InputLanguage.supported.filter { it.id != off }.toSet()
+-            val rows = languageRows(order, enabled)
+-            assertEquals(rows.distinct(), rows)
+-            assertEquals(off, rows.last())
+-        }
++    fun supportedOnlyHasChineseAndEnglish() {
++        assertEquals(listOf("zh", "en"), all)
+     }
+ 
+     @Test
+-    fun unusedLetterLanguagesFoldUnderMoreLanguages() {
+-        val enabled = setOf(InputLanguage.CHINESE, InputLanguage.ENGLISH, InputLanguage.FRENCH, InputLanguage.UNSPECIFIED)
+-        val rows = languageRows(listOf("zh", "en", "fr"), enabled)
+-        val folded = foldedLanguages(rows, enabled)
+-        // 开着的法语、中文、日语（没开也列出）不收；没开的其他字母语言收进去。
+-        assertEquals(false, "fr" in folded)
+-        assertEquals(false, "ja" in folded)
+-        assertEquals(true, "es" in folded && "ru" in folded)
+-        val closed = languageListRows(rows, enabled, moreOpen = false)
+-        assertEquals(MORE_LANGUAGES_ROW, closed.last())
+-        assertEquals(rows.filterNot { it in folded }, closed.dropLast(1))
+-        val open = languageListRows(rows, enabled, moreOpen = true)
+-        assertEquals(closed + folded, open)
+-        assertEquals(open.distinct(), open)
+-    }
+-
+-    @Test
+-    fun noMoreLanguagesRowWhenEveryLanguageIsOn() {
+-        val enabled = InputLanguage.supported.toSet()
+-        val rows = languageRows(InputLanguage.supported.map { it.id }, enabled)
+-        assertEquals(rows, languageListRows(rows, enabled, moreOpen = false))
++    fun staleLetterLanguagesAreNotShown() {
++        val staleOrder = listOf("zh", "en", "es", "de", "ja")
++        val enabled = setOf(InputLanguage.CHINESE, InputLanguage.ENGLISH, InputLanguage.GERMAN, InputLanguage.JAPANESE)
++        val rows = languageRows(staleOrder, enabled)
++        assertEquals(rows.distinct(), rows)
++        assertEquals(all.toSet(), rows.toSet())
++        assertEquals(listOf("zh", "en"), rows.take(2))
+     }
+ 
+     @Test
+     fun keepsDragOrderOfEnabledLanguages() {
+-        val enabled = setOf(InputLanguage.JAPANESE, InputLanguage.CHINESE, InputLanguage.ENGLISH)
+-        val rows = languageRows(listOf("ja", "en", "zh"), enabled)
+-        assertEquals(listOf("ja", "en", "zh"), rows.take(3))
++        val enabled = setOf(InputLanguage.ENGLISH, InputLanguage.CHINESE)
++        val rows = languageRows(listOf("en", "zh"), enabled)
++        assertEquals(listOf("en", "zh"), rows)
+     }
+ }
