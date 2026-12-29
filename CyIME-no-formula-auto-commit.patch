@@ -200,16 +200,16 @@ index 9cf37603f..c07d15943 100644
 +    return if (color == Color.Black && surface.luminance() < 0.25f) Color.White else color
 +}
 diff --git a/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingLanguages.kt b/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingLanguages.kt
-index 5a29c1abc..54da38a4d 100644
+index 5a29c1abc..edcee6ec9 100644
 --- a/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingLanguages.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingLanguages.kt
-@@ -11,7 +11,8 @@ object HandwritingLanguages {
+@@ -10,8 +10,7 @@ object HandwritingLanguages {
+     fun supports(language: InputLanguage): Boolean =
          language == InputLanguage.CHINESE || language == InputLanguage.ENGLISH || language == InputLanguage.JAPANESE
  
-     fun recognitionLanguageForKeyboard(language: InputLanguage): InputLanguage? =
+-    fun recognitionLanguageForKeyboard(language: InputLanguage): InputLanguage? =
 -        language.takeIf { supports(it) }
-+        // 中英文不分：英文键盘的手写也走中文那条识别（字母、数字、符号在 HandwritingUnify 里并入）
-+        if (language == InputLanguage.ENGLISH) InputLanguage.CHINESE else language.takeIf { supports(it) }
++    fun recognitionLanguageForKeyboard(language: InputLanguage): InputLanguage? = InputLanguage.CHINESE
  
      /** 英文候选：只留单个英文字母或数字，按原概率排序去重。 */
      fun latinCandidates(raw: List<HandwritingCandidate>, limit: Int): List<HandwritingCandidate> =
@@ -605,7 +605,7 @@ index adcb63d25..09c64d23c 100644
  
      /** 复制样本到导出文件（app 私有 exports/），返回该文件；无样本时返回 null。 */
 diff --git a/app/src/main/java/com/kingzcheung/xime/model/BuiltinModelCatalog.kt b/app/src/main/java/com/kingzcheung/xime/model/BuiltinModelCatalog.kt
-index dd3d72547..4efb386d7 100644
+index dd3d72547..74202baee 100644
 --- a/app/src/main/java/com/kingzcheung/xime/model/BuiltinModelCatalog.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/model/BuiltinModelCatalog.kt
 @@ -122,16 +122,6 @@ object BuiltinModelCatalog {
@@ -625,12 +625,13 @@ index dd3d72547..4efb386d7 100644
          // 候选注释“释义”用的词典（tools/dictionaries/glossary/build_glossary.py 生成）；id 与 CandidateGlossary.MODEL_ID 一致。
          ModelInfo("candidate-gloss", "候选中英释义词典", "候选注释选「释义」时用：中文候选旁显示英文，英文候选旁显示中文。英→中取自 ECDICT，中→英取自 CC-CEDICT（MDBG）。", ModelCategory.OTHER,
              // v8：去掉俚语／粗口义项，多音字按 Rime 常用读音、义项按英文反查来选（v1 有 几号 → heroin）；补齐常用单字和词组；
-@@ -262,4 +252,6 @@ object BuiltinModelCatalog {
+@@ -262,4 +252,7 @@ object BuiltinModelCatalog {
                      files = listOf(ModelFile("libCyAzooKey.so", "", "16907c1acf748d8b0b731106fcc65c07d70f72eb04d6a5430718b39604b53b50", 15978288L)))
              })),
      )
 +        // 日语已从应用里拿掉：日语手写、词库、引擎、语音和翻译模型都不再列出
-+        .filterNot { model -> model.id.split('-').any { it == "ja" || it == "japanese" } }
++        .filterNot { model -> model.id.split('-').any { it == "ja" || it == "japanese" } ||
++            model.id.startsWith("words-") || model.id.startsWith("sensevoice-multilingual") }
  }
 diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt
 index 9d63aec8f..6af746093 100644
@@ -649,6 +650,47 @@ index 9d63aec8f..6af746093 100644
              // 数字行：同一条路，只是打着中文时数字先上屏候选（ImeTextCommit.literalSubmission）。
              onNumberRowText = { text -> commitKeyText(service, text, numberRow = true) },
              onCommitExactText = { text ->
+diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeSessionController.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeSessionController.kt
+index c69d68da2..abff6dd9e 100644
+--- a/app/src/main/java/com/kingzcheung/xime/service/ImeSessionController.kt
++++ b/app/src/main/java/com/kingzcheung/xime/service/ImeSessionController.kt
+@@ -947,10 +947,11 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
+     /** Share the punctuation preference and serialize the shortcut with typed keys. */
+     internal fun togglePunctuationWidth(notifyAscii: Boolean = false) {
+         service.keyRouter.postRimeJob {
+-            if (service.uiState.value.isAsciiMode) {
+-                if (notifyAscii) withContext(Dispatchers.Main) {
+-                    android.widget.Toast.makeText(service, "英文模式使用半角标点", android.widget.Toast.LENGTH_SHORT).show()
+-                }
++            if (service.uiState.value.isAsciiMode ||
++                service.uiState.value.inputProfile.language.typesLettersDirectly) {
++                SettingsPreferences.setEnglishFullWidth(service, !SettingsPreferences.englishFullWidth(service))
++                service.updateUI()
++                refreshSchemaSwitches()
+                 return@postRimeJob
+             }
+             val full = !service.textCommit.isFullWidthPunctuation()
+diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeTextCommit.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeTextCommit.kt
+index fa1fd357e..c27f23800 100644
+--- a/app/src/main/java/com/kingzcheung/xime/service/ImeTextCommit.kt
++++ b/app/src/main/java/com/kingzcheung/xime/service/ImeTextCommit.kt
+@@ -173,11 +173,11 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
+      * 先结束当前候选，再提交字面内容；手势预览不走此入口。
+      */
+     internal fun isFullWidthPunctuation(): Boolean {
+-        // 全角/半角只作用于中文与日文：英文（ASCII）模式和西班牙、德、法、俄、韩语始终输出半角标点。
+-        // 日文的英数模式除外：全角英数、全角空格是日文输入的常用写法，跟随用户的选择。
+-        if (service.uiState.value.isAsciiMode && !isJapaneseProfile()) return false
+-        // 英文单词方案（cyime_english）不是 ascii 模式，也是英文，同样只出半角（11-12 反馈：英文键盘被自动转成全角）。
+-        if (service.uiState.value.inputProfile.language.typesLettersDirectly) return false
++        // 英文（ASCII 模式或英文单词方案）看英文自己的开关
++        if ((service.uiState.value.isAsciiMode && !isJapaneseProfile()) ||
++            service.uiState.value.inputProfile.language.typesLettersDirectly) {
++            return com.kingzcheung.xime.settings.SettingsPreferences.englishFullWidth(service)
++        }
+         return punctuationWidthChoice()
+     }
+ 
 diff --git a/app/src/main/java/com/kingzcheung/xime/service/StylusInput.kt b/app/src/main/java/com/kingzcheung/xime/service/StylusInput.kt
 index 41555424f..0d66baea9 100644
 --- a/app/src/main/java/com/kingzcheung/xime/service/StylusInput.kt
@@ -721,18 +763,55 @@ index b82434ef6..6c4f0a673 100644
              }
          }
 diff --git a/app/src/main/java/com/kingzcheung/xime/settings/InputProfile.kt b/app/src/main/java/com/kingzcheung/xime/settings/InputProfile.kt
-index 0de3037fc..9472b7557 100644
+index 0de3037fc..567a72964 100644
 --- a/app/src/main/java/com/kingzcheung/xime/settings/InputProfile.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/settings/InputProfile.kt
-@@ -22,7 +22,7 @@ enum class InputLanguage(val id: String, val displayName: String) {
+@@ -21,8 +21,7 @@ enum class InputLanguage(val id: String, val displayName: String) {
+          * The elder package offers only Chinese and English; see docs/development/elder-pack-spec.md.
           * 这个顺序就是各页列语言的默认顺序：中文、英文、日语，其余在后（用户 11-19：有的页面日语排在英语上面）。
           */
-         val supported = if (com.kingzcheung.xime.BuildConfig.ELDER) listOf(CHINESE, ENGLISH)
+-        val supported = if (com.kingzcheung.xime.BuildConfig.ELDER) listOf(CHINESE, ENGLISH)
 -            else listOf(CHINESE, ENGLISH, JAPANESE, SPANISH, GERMAN, FRENCH, ITALIAN, PORTUGUESE, RUSSIAN, KOREAN, VIETNAMESE, MALAY)
-+            else listOf(CHINESE, ENGLISH, SPANISH, GERMAN, FRENCH, ITALIAN, PORTUGUESE, RUSSIAN, KOREAN, VIETNAMESE, MALAY)
++        val supported = listOf(CHINESE, ENGLISH)
          /**
           * Languages a shipped speech recognizer can transcribe. Of the [LetterLanguage]s only Korean has one:
           * SenseVoice also recognizes Korean (GitHub #453), so it is the only Korean recognizer.
+diff --git a/app/src/main/java/com/kingzcheung/xime/settings/SettingsPreferences.kt b/app/src/main/java/com/kingzcheung/xime/settings/SettingsPreferences.kt
+index dc7552f9c..909dc546f 100644
+--- a/app/src/main/java/com/kingzcheung/xime/settings/SettingsPreferences.kt
++++ b/app/src/main/java/com/kingzcheung/xime/settings/SettingsPreferences.kt
+@@ -57,6 +57,17 @@ object SettingsPreferences {
+         getPrefs(context).edit().putString(KEY_GLASS_LIQUID_STRENGTH, id).apply()
+     }
+     const val KEY_PUNCTUATION_FULL_WIDTH = "punctuation_full_width"
++    /** 英文输入单独记自己的全角选择，默认半角，不随中文。 */
++    private const val KEY_ENGLISH_FULL_WIDTH = "punctuation_full_width_english"
++    private var englishWidthState: androidx.compose.runtime.MutableState<Boolean>? = null
++    private fun englishWidth(context: Context) = englishWidthState
++        ?: androidx.compose.runtime.mutableStateOf(getPrefs(context).getBoolean(KEY_ENGLISH_FULL_WIDTH, false))
++            .also { englishWidthState = it }
++    fun englishFullWidth(context: Context): Boolean = englishWidth(context).value
++    fun setEnglishFullWidth(context: Context, full: Boolean) {
++        englishWidth(context).value = full
++        getPrefs(context).edit().putBoolean(KEY_ENGLISH_FULL_WIDTH, full).apply()
++    }
+     fun punctuationFullWidth(context: Context, default: Boolean): Boolean =
+         getPrefs(context).getBoolean(KEY_PUNCTUATION_FULL_WIDTH, default)
+     fun setPunctuationFullWidth(context: Context, full: Boolean) {
+diff --git a/app/src/main/java/com/kingzcheung/xime/speech/AsrModelManager.kt b/app/src/main/java/com/kingzcheung/xime/speech/AsrModelManager.kt
+index 925d972b7..db6249b5d 100644
+--- a/app/src/main/java/com/kingzcheung/xime/speech/AsrModelManager.kt
++++ b/app/src/main/java/com/kingzcheung/xime/speech/AsrModelManager.kt
+@@ -88,7 +88,8 @@ class AsrModelManager(private val context: Context) {
+         val fromIndex = ModelManager.getModelsByCategory(ModelCategory.ASR)
+             .map { toAsrModelInfo(it) }
+         // The speech catalog is for recognizers only; a speaker (voiceprint) entry must never become a fake ASR model.
+-        return (fromIndex + SpeechModelCatalog.models.filter { it.category == ModelCategory.ASR }.map(::toAsrModelInfo) + DEFAULT_MODEL)
++        return (fromIndex + SpeechModelCatalog.models.filter { m -> m.category == ModelCategory.ASR &&
++            !m.id.startsWith("sensevoice-multilingual") && m.id.split('-').none { it == "ja" } }.map(::toAsrModelInfo) + DEFAULT_MODEL)
+             .distinctBy { it.id }.sortedBy { SpeechModelSelection.primaryIds.indexOf(it.id).let { order -> if (order < 0) Int.MAX_VALUE else order } }
+     }
+ 
 diff --git a/app/src/main/java/com/kingzcheung/xime/translate/ClipboardTranslator.kt b/app/src/main/java/com/kingzcheung/xime/translate/ClipboardTranslator.kt
 index 5c6c36c55..6009164e4 100644
 --- a/app/src/main/java/com/kingzcheung/xime/translate/ClipboardTranslator.kt
@@ -1543,10 +1622,34 @@ index b8970ead3..5311d755a 100644
              .putString("qwerty_stagger_mode", qwertyStagger.name)
              .putFloat("qwerty_stagger_custom", qwertyStaggerCustom.coerceIn(QWERTY_STAGGER_MIN, QWERTY_STAGGER_MAX))
 diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt
-index d6459c1c5..15b77ec82 100644
+index d6459c1c5..deb6af720 100644
 --- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt
-@@ -1536,6 +1536,8 @@ fun KeyboardView(
+@@ -533,8 +533,11 @@ fun KeyboardView(
+             .distinctUntilChanged()
+             .collect { viewModel.requestAutoCapsRefresh() }
+     }
+-    val punctuationFull = !state.isAsciiMode && !state.inputProfile.language.typesLettersDirectly && (state.schemaSwitches.firstOrNull { it.name == "full_shape" }?.currentIndex?.let { it == 1 }
+-        ?: SettingsPreferences.punctuationFullWidth(androidx.compose.ui.platform.LocalContext.current, true))
++    val englishWidthContext = state.isAsciiMode || state.inputProfile.language.typesLettersDirectly
++    val englishFull = SettingsPreferences.englishFullWidth(androidx.compose.ui.platform.LocalContext.current)
++    val punctuationFull = if (englishWidthContext) englishFull
++        else state.schemaSwitches.firstOrNull { it.name == "full_shape" }?.currentIndex?.let { it == 1 }
++            ?: SettingsPreferences.punctuationFullWidth(androidx.compose.ui.platform.LocalContext.current, true)
+     // 打开了「跟随全角半角」的字母键角标按它换写法（KeysConfigHelper.getKeyGesture）；在画键之前更新。
+     com.kingzcheung.xime.settings.KeysConfigHelper.cornerFullWidth = punctuationFull
+     // 按住空格说话滑到右上角锁定：空格和键区右上角浮出的锁按钮共用这一份状态（SpaceVoiceLock）。
+@@ -1332,7 +1335,8 @@ fun KeyboardView(
+                 com.kingzcheung.xime.settings.InputScheme.ZHUYIN)
+         fun quickAction(id: String): ToolbarAction? {
+             val item = resolveToolbarButtonItem(id, state.toolbarPluginButtons) ?: return null
+-            val widthSwitch = if (state.isAsciiMode) null else state.schemaSwitches.firstOrNull { it.name == "full_shape" }
++            val widthSwitch = state.schemaSwitches.firstOrNull { it.name == "full_shape" }
++                ?.let { if (englishWidthContext) it.copy(currentIndex = if (englishFull) 1 else 0) else it }
+             val onClick: () -> Unit = when (item) {
+                 is ToolbarButtonItem.Builtin -> when (item.button) {
+                     ToolbarButton.EMOJI -> ({ viewModel.toggleOverlay(OverlayRoute.Emoji) })
+@@ -1536,6 +1540,8 @@ fun KeyboardView(
                  .hiddenDuringCursorControl(spaceVoiceLock, inputPreferences, candidateState, state.inputProfile, underlayOnly = false)
          ) {
              var handwritingCandidates by remember(state.inputSessionId, state.inputProfile.language) { mutableStateOf<List<String>>(emptyList()) }
@@ -1555,7 +1658,7 @@ index d6459c1c5..15b77ec82 100644
              var handwritingClearSignal by remember(state.inputSessionId, state.inputProfile.language) { mutableIntStateOf(0) }
              val handwritingWordsContext = LocalContext.current.applicationContext
              val handwritingCallbacks by rememberUpdatedState(callbacks)
-@@ -1562,18 +1564,40 @@ fun KeyboardView(
+@@ -1562,31 +1568,68 @@ fun KeyboardView(
                  }
              }
              fun refreshHandwritingCandidates() {
@@ -1590,6 +1693,7 @@ index d6459c1c5..15b77ec82 100644
 +                        handwritingCommitted = choice
 +                        com.kingzcheung.xime.handwriting.HandwritingTemplates.learnSelection(handwritingContext, choice.trim())
 +                    }
++                    clearHandwriting()
 +                    return
 +                }
                  handwritingPending.select(index)?.let {
@@ -1598,7 +1702,10 @@ index d6459c1c5..15b77ec82 100644
                      // 假名 / 字母边用边学：选中的字记成这次笔迹的新模板（英文新词前补的空格不算）
                      com.kingzcheung.xime.handwriting.HandwritingTemplates.learnSelection(handwritingContext, it.trim())
                      clearHandwriting()
-@@ -1581,12 +1605,23 @@ fun KeyboardView(
+                 }
++                // 手动点过候选就整栏收起；还没确认的字先按首选上屏
++                handwritingPending.confirmAll().takeIf { it.isNotEmpty() }?.let { commitHandwritingText(it) }
++                clearHandwriting()
              }
              fun confirmHandwriting() {
                  handwritingPending.confirmAll().takeIf { it.isNotEmpty() }?.let {
@@ -1623,7 +1730,7 @@ index d6459c1c5..15b77ec82 100644
              DisposableEffect(handwritingPending) {
                  viewModel.confirmPendingHandwriting = { if (handwritingPending.size > 0) confirmHandwriting() }
                  onDispose { viewModel.confirmPendingHandwriting = null }
-@@ -1622,10 +1657,10 @@ fun KeyboardView(
+@@ -1622,10 +1665,10 @@ fun KeyboardView(
              val keyboardInk = if (!keyboardInkOn && !penInkOn) null else rememberKeyboardInk(
                  sessionKey = state.inputSessionId,
                  canStart = { !candidateState.value.isComposing },
@@ -1637,7 +1744,7 @@ index d6459c1c5..15b77ec82 100644
                  pendingTail = { handwritingPending.tail() },
                  onRecognition = { segments ->
                      handwritingPending.append(segments)
-@@ -1636,6 +1671,7 @@ fun KeyboardView(
+@@ -1636,6 +1679,7 @@ fun KeyboardView(
                      refreshHandwritingCandidates()
                  },
                  onKey = { key -> keyboardInkKey[0]?.invoke(key) },
@@ -1645,7 +1752,7 @@ index d6459c1c5..15b77ec82 100644
                  fingers = keyboardInkOn,
                  pen = penInkOn,
              )
-@@ -3126,7 +3162,7 @@ fun KeyboardView(
+@@ -3126,7 +3170,7 @@ fun KeyboardView(
                          val onKeyboardInkKey: (String) -> Unit = { key ->
                              val base = inkKeyBase[0] ?: fullScreenOnKeyPress
                              when {
@@ -1654,7 +1761,7 @@ index d6459c1c5..15b77ec82 100644
                                  key == "delete" -> { handwritingPending.deleteLast(); refreshHandwritingCandidates() }
                                  key == "clear_all" || key == "clear_composition" -> clearHandwriting()
                                  key == "space" -> confirmHandwriting()
-@@ -3280,6 +3316,7 @@ fun KeyboardView(
+@@ -3280,6 +3324,7 @@ fun KeyboardView(
                              sessionKey = state.inputSessionId,
                              bottomPaddingDp = 0,
                              onKeyPress = { key ->
@@ -1662,7 +1769,7 @@ index d6459c1c5..15b77ec82 100644
                                  when (key) {
                                      "expand" -> callbacks.onHandwritingExpand?.invoke(true)
                                      "collapse" -> callbacks.onHandwritingExpand?.invoke(false)
-@@ -3312,7 +3349,7 @@ fun KeyboardView(
+@@ -3312,7 +3357,7 @@ fun KeyboardView(
                                      else -> { confirmHandwriting(); callbacks.onCommitText?.invoke(key) }
                                  }
                              },
@@ -1671,7 +1778,7 @@ index d6459c1c5..15b77ec82 100644
                              pendingTail = { handwritingPending.tail() },
                              onRecognition = { segments ->
                                  if (segments.any { it.replacesPending }) handwritingPending.clear()
-@@ -3327,6 +3364,10 @@ fun KeyboardView(
+@@ -3327,6 +3372,10 @@ fun KeyboardView(
                              onButtonFeedback = { key ->
                                  callbacks.onKeyPressDown?.invoke(key)
                              },
@@ -1682,6 +1789,14 @@ index d6459c1c5..15b77ec82 100644
                              clearSignal = handwritingClearSignal,
                              keyBackgroundColor = keyBgColor,
                              keyTextColor = keyTextColor,
+@@ -3807,6 +3856,7 @@ fun KeyboardView(
+                             }
+                         },
+                         onBack = { viewModel.returnToTextKeyboard() },
++                        handwritingReturn = page.textMainType() == MainType.HANDWRITING,
+                         onNumber = {
+                             callbacks.onCommitTypedBeforeModeChange?.invoke()
+                             viewModel.enterPanel(PanelType.NUMBER)
 diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/NumberKeyboardLayout.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/NumberKeyboardLayout.kt
 index 1334e6c38..67a8ca040 100644
 --- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/NumberKeyboardLayout.kt
@@ -1758,7 +1873,7 @@ index 77d6769e8..a4142da4c 100644
      /** 26 键、14 键字母上方的一排（「键盘布局 → 数字行」打开，默认关）；格数不限，所有格平分这一排。 */
      NUMBER_ROW("number_row", "数字行", "字母上方一排，在「键盘布局」里打开", null, false),
 diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/SymbolKeyboardLayout.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/SymbolKeyboardLayout.kt
-index 36868ce71..7ff6c82fe 100644
+index 36868ce71..87ae92d54 100644
 --- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/SymbolKeyboardLayout.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/SymbolKeyboardLayout.kt
 @@ -32,6 +32,7 @@ import androidx.compose.material3.Text
@@ -1769,18 +1884,39 @@ index 36868ce71..7ff6c82fe 100644
  import com.kingzcheung.xime.keyboard.KeyboardInputPage
  import androidx.compose.runtime.Composable
  import androidx.compose.runtime.LaunchedEffect
-@@ -313,7 +314,9 @@ fun SymbolKeyboardLayout(
+@@ -77,6 +78,7 @@ import kotlin.math.roundToInt
+ fun SymbolKeyboardLayout(
+     onSelect: (String) -> Unit,
+     onBack: () -> Unit,
++    handwritingReturn: Boolean = false,
+     onKeyPressDown: ((String) -> Unit)? = null,
+     /** 删除键松手，同 26 键删除键的 onRelease（松手振动设置）。 */
+     onKeyRelease: ((String) -> Unit)? = null,
+@@ -313,8 +315,21 @@ fun SymbolKeyboardLayout(
              horizontalArrangement = Arrangement.Start,
              verticalAlignment = Alignment.CenterVertically
          ) {
 -            for (slot in com.kingzcheung.xime.keyboard.modeSlotOrder(LocalKeyboardInputPreferences.current.swapModeKeys)) {
+-                KeyboardModeKey(
 +            // 符号页不放 123 键，只留回到打字键盘的那一个
 +            for (slot in com.kingzcheung.xime.keyboard.modeSlotOrder(LocalKeyboardInputPreferences.current.swapModeKeys)
 +                .filter { modeSlotTarget(KeyboardInputPage.SYMBOLS, it, "").action != "number" }) {
-                 KeyboardModeKey(
++                if (handwritingReturn) ActionKeyButton(
++                    text = "手写",
++                    onClick = onBack,
++                    onPress = { if (onKeyPressDown != null) onKeyPressDown("mode_change") else onHapticFeedback?.invoke() },
++                    onRelease = {},
++                    backgroundColor = specialKeyBackgroundColor,
++                    textColor = specialKeyTextColor,
++                    modifier = Modifier.weight(bottom.mode).testTag("symbol-handwriting"),
++                    shadowEnabled = shadowEnabled,
++                    shadowElevation = shadowElevation,
++                    shadowShapeRadius = shadowShapeRadius,
++                ) else KeyboardModeKey(
                      slot = slot, page = KeyboardInputPage.SYMBOLS,
                      onKeyPress = { action -> if (action == "abc") onBack() else onNumber() },
-@@ -328,7 +331,7 @@ fun SymbolKeyboardLayout(
+                     onKeyPressDown = { action ->
+@@ -328,7 +343,7 @@ fun SymbolKeyboardLayout(
              }
              BoxWithConstraints(
                  modifier = Modifier
@@ -1790,7 +1926,7 @@ index 36868ce71..7ff6c82fe 100644
                      .testTag("symbol-category-strip"),
                  contentAlignment = Alignment.CenterStart,
 diff --git a/app/src/main/java/com/kingzcheung/xime/ui/settings/HandwritingTrainingScreen.kt b/app/src/main/java/com/kingzcheung/xime/ui/settings/HandwritingTrainingScreen.kt
-index 6fe7810b3..6361b2fd1 100644
+index 6fe7810b3..97bb4cb21 100644
 --- a/app/src/main/java/com/kingzcheung/xime/ui/settings/HandwritingTrainingScreen.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/ui/settings/HandwritingTrainingScreen.kt
 @@ -167,7 +167,7 @@ private const val SPEN_INSERT_ACTION = "com.samsung.pen.INSERT"
@@ -1811,6 +1947,17 @@ index 6fe7810b3..6361b2fd1 100644
              }
              _events.emit(TrainingEvent.Message(text))
              if (total > 0) {
+@@ -1026,10 +1024,6 @@ private fun HandwritingTrainingBody(
+                                 onClick = { moreMenu = false; viewModel.removeCurrentSamples() },
+                             )
+                         }
+-                        CompactMenuRow(
+-                            label = "导入公式题库(CSV)", icon = Icons.Filled.FileOpen,
+-                            onClick = { moreMenu = false; importLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*")) },
+-                        )
+                         CompactMenuRow(
+                             label = "导入题库文件(.tsv)", icon = Icons.Filled.FileOpen,
+                             onClick = { moreMenu = false; bankLauncher.launch(arrayOf("*/*")) },
 diff --git a/app/src/main/java/com/kingzcheung/xime/ui/settings/InputExperienceSettings.kt b/app/src/main/java/com/kingzcheung/xime/ui/settings/InputExperienceSettings.kt
 index 83d94352f..521ae7c32 100644
 --- a/app/src/main/java/com/kingzcheung/xime/ui/settings/InputExperienceSettings.kt
@@ -2019,7 +2166,7 @@ index ce8eb3160..ddacb321a 100644
 -    <locale android:name="ja" />
  </locale-config>
 diff --git a/app/src/test/java/com/kingzcheung/xime/handwriting/HandwritingLanguagesTest.kt b/app/src/test/java/com/kingzcheung/xime/handwriting/HandwritingLanguagesTest.kt
-index 4131efe8c..7ad3002c0 100644
+index 4131efe8c..00e2cbea1 100644
 --- a/app/src/test/java/com/kingzcheung/xime/handwriting/HandwritingLanguagesTest.kt
 +++ b/app/src/test/java/com/kingzcheung/xime/handwriting/HandwritingLanguagesTest.kt
 @@ -12,7 +12,8 @@ class HandwritingLanguagesTest {
@@ -2027,7 +2174,7 @@ index 4131efe8c..7ad3002c0 100644
          for (language in listOf(InputLanguage.CHINESE, InputLanguage.ENGLISH, InputLanguage.JAPANESE)) {
              assertTrue(language.name, HandwritingLanguages.supports(language))
 -            assertEquals(language, HandwritingLanguages.recognitionLanguageForKeyboard(language))
-+            assertEquals(if (language == InputLanguage.ENGLISH) InputLanguage.CHINESE else language,
++            assertEquals(InputLanguage.CHINESE,
 +                HandwritingLanguages.recognitionLanguageForKeyboard(language))
          }
          assertFalse(HandwritingLanguages.supports(InputLanguage.UNSPECIFIED))
