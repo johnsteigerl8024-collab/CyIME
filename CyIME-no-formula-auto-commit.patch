@@ -631,8 +631,22 @@ index dd3d72547..74202baee 100644
 +        .filterNot { model -> model.id.split('-').any { it == "ja" || it == "japanese" } ||
 +            model.id.startsWith("words-") || model.id.startsWith("sensevoice-multilingual") }
  }
+diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeKeyRouter.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeKeyRouter.kt
+index e7b4f0ee5..530e6331c 100644
+--- a/app/src/main/java/com/kingzcheung/xime/service/ImeKeyRouter.kt
++++ b/app/src/main/java/com/kingzcheung/xime/service/ImeKeyRouter.kt
+@@ -2658,7 +2658,8 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
+                         // 德语这类语言上点语言键是回排第一的语言（不是英文）：不先把界面翻成英文，等切完再换。
+                         val goesHome = !state.isAsciiMode && com.kingzcheung.xime.settings.LanguageSwitchPreferences.homeFrom(
+                             schemaLanguage, com.kingzcheung.xime.settings.InputModes.languageOrder(service), enabledLanguages) != null
+-                        if (!goesHome) withEditor {
++                        // 框里还有首选中文时不提前翻成英文：要先按中文把它定下来，再切换
++                        if (!goesHome && service.sessionController.autoCandidate() == null) withEditor {
+                             service.uiState.value = service.uiState.value.copy(isAsciiMode = optimisticTarget)
+                             service.keyboardViewModel.dispatch(
+                                 com.kingzcheung.xime.ui.keyboard.KeyboardDispatchAction.AsciiModeChanged(optimisticTarget, schemaId)
 diff --git a/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt b/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt
-index 9d63aec8f..9ae6260ea 100644
+index 9d63aec8f..018eaeacc 100644
 --- a/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/service/ImeKeyboardCallbacks.kt
 @@ -105,7 +105,10 @@ internal fun rememberImeKeyboardCallbacks(
@@ -642,8 +656,8 @@ index 9d63aec8f..9ae6260ea 100644
 -            onKeyPress = keyPress@{ key, isShifted ->
 +            onKeyPress = keyPress@{ pressed, isShifted ->
 +                val auto = service.sessionController.autoCandidate() != null
-+                // 首选字已经在框里时：删除键 = 退出候选并删掉它
-+                val key = if (auto && pressed == "delete") "clear_composition" else pressed
++                // 删除键照常只删一个拼音字母，框里的首选字跟着更新
++                val key = pressed
                  val swipe = CustomMergedSwipe.take()
                  if (service.inputReadiness.ticket() == null) {
                      service.noteInputDropped("key_not_ready")
