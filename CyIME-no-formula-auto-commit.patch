@@ -337,18 +337,15 @@ index 5171fbce9..a665faa3f 100644
       * 训练样本文件见 TrainingSampleStore（files/handwriting_training/samples.jsonl）。
 diff --git a/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingUnify.kt b/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingUnify.kt
 new file mode 100644
-index 000000000..6327a6525
+index 000000000..6020acba6
 --- /dev/null
 +++ b/app/src/main/java/com/kingzcheung/xime/handwriting/HandwritingUnify.kt
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,34 @@
 +package com.kingzcheung.xime.handwriting
 +
-+/** 不分中英文：汉字结果里并入同一模型认出的字母、数字、符号；并排写的字母串、数字串拼成一个词。 */
++/** 不分中英文：汉字结果里并入同一模型认出的字母、数字、符号（一次一个字）。 */
 +internal object HandwritingUnify {
 +    private const val PUNCTUATION = "，。、？！：；“”‘’（）《》【】…—·￥×÷"
-+    private const val HAN_CONFIDENT = 0.6f
-+    private const val WORD_MIN_SCORE = 0.3f
-+
 +    private fun halfWidth(text: String): String {
 +        val c = text.singleOrNull() ?: return text
 +        val half = (c.code - 0xFEE0).toChar()
@@ -360,9 +357,6 @@ index 000000000..6327a6525
 +        return c.code in 0x21..0x7E || c in PUNCTUATION || c.code in 0xFF01..0xFF5E
 +    }
 +
-+    private fun isAlnum(text: String): Boolean =
-+        text.length == 1 && text[0].code < 0x80 && text[0].isLetterOrDigit()
-+
 +    fun apply(
 +        strokes: List<List<Pair<Float, Float>>>,
 +        gaps: List<Long>,
@@ -372,31 +366,6 @@ index 000000000..6327a6525
 +        },
 +    ): List<OverlappedHandwritingRecognizer.Segment> {
 +        if (strokes.isEmpty() || segments.isEmpty()) return segments
-+        val hanScore = segments.map { it.candidates.firstOrNull()?.score ?: 0f }.average().toFloat()
-+
-+        if (strokes.size >= 2 && hanScore < HAN_CONFIDENT) {
-+            val letters = OverlappedHandwritingRecognizer(
-+                maxSegments = 12, maxStrokesPerSegment = 4, sideBySide = true, lettersApart = true,
-+                letterCost = OverlappedHandwritingRecognizer.MODEL_LETTER_COST,
-+            ).recognize(strokes, gaps) { ink, k ->
-+                HandwritingLanguages.latinCandidates(raw(ink, HandwritingTemplates.OCH_TOP_N), k)
-+            }.segments
-+            if (letters.size >= 2 && letters.all { isAlnum(it.candidates.firstOrNull()?.char.orEmpty()) }) {
-+                val score = letters.map { it.candidates.first().score }.average().toFloat()
-+                if (score > hanScore && score > WORD_MIN_SCORE) {
-+                    val tops = letters.map { it.candidates.first().char }
-+                    // 首选整词，后面是只换一个字母的写法
-+                    val variants = letters.indices.mapNotNull { i ->
-+                        letters[i].candidates.getOrNull(1)?.let { alt ->
-+                            HandwritingCandidate(tops.toMutableList().also { it[i] = alt.char }.joinToString(""), score * 0.5f)
-+                        }
-+                    }
-+                    return listOf(OverlappedHandwritingRecognizer.Segment(
-+                        0, strokes.size, listOf(HandwritingCandidate(tops.joinToString(""), score)) + variants))
-+                }
-+            }
-+        }
-+
 +        val only = segments.singleOrNull() ?: return segments
 +        val others = raw(strokes, 40).map { it.copy(char = halfWidth(it.char)) }
 +            .filter { isOther(it.char) }.distinctBy { it.char }.take(3)
@@ -904,7 +873,7 @@ index 333125165..65d617c84 100644
                  phase = HandwritingPhase.NO_RESULT
                  dropPreview()
 diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/HandwritingKeyboardLayout.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/HandwritingKeyboardLayout.kt
-index 570890834..6a4124150 100644
+index 570890834..f1f6516ec 100644
 --- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/HandwritingKeyboardLayout.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/HandwritingKeyboardLayout.kt
 @@ -1,6 +1,8 @@
@@ -1086,17 +1055,83 @@ index 570890834..6a4124150 100644
                  }
              } else {
                  // 只传不可变快照；每次创建新窗口，取消的本地推理不会污染下一字缓存。
-@@ -373,7 +321,8 @@ fun HandwritingKeyboardLayout(
-                             ).segments
+@@ -329,85 +277,35 @@ fun HandwritingKeyboardLayout(
+                         val startsWord = recognitionLanguage == InputLanguage.ENGLISH && wordSpacing.next(points).startsWord
+                         val useCyInkZh = recognitionLanguage == InputLanguage.CHINESE &&
+                             com.kingzcheung.xime.handwriting.CyInkZhRecognizer.isAvailable(context)
+-                        val recognized = if (useCyInkZh) {
+-                            com.kingzcheung.xime.handwriting.CyInkZhRecognizer.recognizeUnified(
+-                                context = context,
+-                                strokes = points,
+-                                topK = 10,
+-                                filter = { cands ->
+-                                    com.kingzcheung.xime.settings.CharacterSwitchLists.withoutHidden(context, cands) { it.char }
+-                                },
+-                                checkActive = { ensureActive() },
+-                                gaps = gaps,
+-                            )
+-                        } else if (recognitionLanguage == InputLanguage.CHINESE) {
+-                            chineseRecognizer.recognizeDeferred(
+-                                points,
+-                                gaps,
+-                                fastPredictFn = { seg, topK ->
+-                                    ensureActive()
+-                                    val candidates = HandwritingEngine.predict(seg, topK, InputLanguage.CHINESE, includeRare = false)
+-                                    com.kingzcheung.xime.settings.CharacterSwitchLists.withoutHidden(context, candidates) { it.char }
+-                                },
+-                                finalPredictFn = { seg, topK ->
+-                                    ensureActive()
+-                                    val candidates = HandwritingEngine.predict(seg, topK, InputLanguage.CHINESE, includeRare = true)
+-                                    com.kingzcheung.xime.settings.CharacterSwitchLists.withoutHidden(context, candidates) { it.char }
+-                                },
+-                            ).segments
++                        // 只认单字：整板笔迹当一个字，不切分、不连写
++                        ensureActive()
++                        val single = if (useCyInkZh) {
++                            com.kingzcheung.xime.handwriting.CyInkZhRecognizer.recognizeSingle(context, points, 10)
+                         } else {
+-                            OverlappedHandwritingRecognizer(
+-                                maxSegments = SIDE_BY_SIDE_MAX_CHARS,
+-                                sideBySide = true,
+-                                maxStrokesPerSegment = if (recognitionLanguage == InputLanguage.ENGLISH) 4
+-                                else OverlappedHandwritingRecognizer.DEFAULT_MAX_STROKES_PER_SEGMENT,
+-                                lettersApart = recognitionLanguage == InputLanguage.ENGLISH,
+-                                letterCost = OverlappedHandwritingRecognizer.MODEL_LETTER_COST,
+-                            ).recognize(
+-                                points,
+-                                gaps,
+-                                predictFn = { seg, topK ->
+-                                    ensureActive()
+-                                    HandwritingEngine.predict(seg, topK, recognitionLanguage)
+-                                },
+-                            ).segments
++                            HandwritingEngine.predict(points, 10, InputLanguage.CHINESE, includeRare = true)
                          }
-                         val withParts = if (recognitionLanguage == InputLanguage.CHINESE) {
+-                        val withParts = if (recognitionLanguage == InputLanguage.CHINESE) {
 -                            val rescued = EnglishWordRecognizer.maybeRescueMixedChinese(context, points, recognized)
-+                            val rescued = com.kingzcheung.xime.handwriting.HandwritingUnify.apply(points, gaps,
-+                                EnglishWordRecognizer.maybeRescueMixedChinese(context, points, recognized))
-                             val firstText = rescued.firstOrNull()?.candidates?.firstOrNull()?.char.orEmpty()
-                             val isSingleHan = firstText.length == 1 &&
-                                 com.kingzcheung.xime.handwriting.HandwritingCandidatePolicy.isHanCharacter(firstText)
-@@ -396,18 +345,19 @@ fun HandwritingKeyboardLayout(
+-                            val firstText = rescued.firstOrNull()?.candidates?.firstOrNull()?.char.orEmpty()
+-                            val isSingleHan = firstText.length == 1 &&
+-                                com.kingzcheung.xime.handwriting.HandwritingCandidatePolicy.isHanCharacter(firstText)
+-                            val joinTail = if (useCyInkZh && !isSingleHan) null else if (!isSingleHan) null else previous
+-                            com.kingzcheung.xime.handwriting.HandwritingJoin.join(joinTail, points,
+-                                com.kingzcheung.xime.handwriting.HandwritingParts.suggest(context, rescued),
+-                                OverlappedHandwritingRecognizer.DEFAULT_MAX_STROKES_PER_SEGMENT) { ink ->
+-                                ensureActive()
+-                                val merged = if (useCyInkZh) {
+-                                    com.kingzcheung.xime.handwriting.CyInkZhRecognizer.recognizeSingle(context, ink, 8)
+-                                } else {
+-                                    HandwritingEngine.predict(ink, 8, recognitionLanguage)
+-                                }
+-                                com.kingzcheung.xime.settings.CharacterSwitchLists.withoutHidden(context, merged) { it.char }
+-                            }
+-                        } else recognized
+-                        spaced(withParts, startsWord)
++                        val candidates = com.kingzcheung.xime.settings.CharacterSwitchLists.withoutHidden(context, single) { it.char }
++                        val recognized = if (candidates.isEmpty()) emptyList()
++                        else listOf(OverlappedHandwritingRecognizer.Segment(0, points.size, candidates))
++                        com.kingzcheung.xime.handwriting.HandwritingUnify.apply(points, gaps, recognized)
+                     }
+                 }
              }
          }, onNewCharacter = {
              // 落笔就先把模型加载上（已加载时只是两次判断）：键盘收起后模型会卸载，
@@ -1121,7 +1156,7 @@ index 570890834..6a4124150 100644
      }
      val modelDownloaded by remember {
          ModelManager.downloadStates.map { it["ochwpro"] is ModelDownloadState.Complete }.distinctUntilChanged()
-@@ -437,6 +387,7 @@ fun HandwritingKeyboardLayout(
+@@ -437,6 +335,7 @@ fun HandwritingKeyboardLayout(
          // 写字时碰到旁边的键（刚抬笔、手指还在画板上）：不响不震，也不把写了一半的字认出来上屏（见 HandwritingTouchGuard）
          if (session.ignoresKey(action)) return
          feedback?.invoke(action)
@@ -1129,7 +1164,7 @@ index 570890834..6a4124150 100644
          session.press(action)
      }
  
-@@ -460,20 +411,10 @@ fun HandwritingKeyboardLayout(
+@@ -460,20 +359,10 @@ fun HandwritingKeyboardLayout(
              normalControlMetrics = currentVisualMetrics
              normalControlGutter = currentVisualMetrics.gutterX
          }
@@ -1151,7 +1186,7 @@ index 570890834..6a4124150 100644
              if (language == InputLanguage.JAPANESE && !expanded && showFiftyTone) {
                  JapaneseFiftyTonePanel(
                      katakana = fiftyToneKatakana,
-@@ -534,7 +475,7 @@ fun HandwritingKeyboardLayout(
+@@ -534,7 +423,7 @@ fun HandwritingKeyboardLayout(
                  }
              }
              // 日语手写有笔迹时在画板底部左右角落显示「清空」与「撤回一笔」（MOJi 手写同款便捷纠错）。
@@ -1160,7 +1195,7 @@ index 570890834..6a4124150 100644
                  Surface(
                      onClick = { press("clear_all") },
                      modifier = Modifier.align(Alignment.BottomStart).padding(8.dp).testTag("handwriting-ja-clear"),
-@@ -554,46 +495,31 @@ fun HandwritingKeyboardLayout(
+@@ -554,46 +443,31 @@ fun HandwritingKeyboardLayout(
                      Text("↩ 撤回", fontSize = 12.sp, modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp))
                  }
              }
@@ -1225,7 +1260,7 @@ index 570890834..6a4124150 100644
              androidx.compose.runtime.DisposableEffect(expanded, reportGlassRegion) {
                  if (!expanded) reportGlassRegion?.invoke(null)
                  onDispose { reportGlassRegion?.invoke(null) }
-@@ -624,10 +550,12 @@ fun HandwritingKeyboardLayout(
+@@ -624,10 +498,12 @@ fun HandwritingKeyboardLayout(
              if (expanded) {
                  Row(Modifier.fillMaxWidth().height(footerHeight).background(functionRowBackground)
                      .testTag("handwriting-symbol-row")) {
@@ -1242,7 +1277,7 @@ index 570890834..6a4124150 100644
                      HandwritingFunctionKey("delete", { press("delete") }, specialKeyBackgroundColor,
                          specialKeyTextColor, Modifier.width(functionKeyWidth).fillMaxHeight(), onClear = { press("clear_all") },
                          onUndo = { press("undo_clear") })
-@@ -642,7 +570,7 @@ fun HandwritingKeyboardLayout(
+@@ -642,7 +518,7 @@ fun HandwritingKeyboardLayout(
                      HandwritingFunctionKey(action, { press(action) },
                          if (special) specialKeyBackgroundColor else keyBackgroundColor,
                          if (special) specialKeyTextColor else keyTextColor,
@@ -1251,7 +1286,7 @@ index 570890834..6a4124150 100644
                  }
              }
              }
-@@ -659,7 +587,7 @@ fun HandwritingKeyboardLayout(
+@@ -659,7 +535,7 @@ fun HandwritingKeyboardLayout(
  @Composable
  internal fun handwritingKeyLabel(action: String): String = when (action) {
      "delete" -> "删除"; "enter" -> "回车"; "space" -> "空格"
@@ -1260,7 +1295,7 @@ index 570890834..6a4124150 100644
      "expand" -> "全屏手写"; "collapse" -> "收起全屏手写"; else -> punctuationKeyLabel(action)
  }
  
-@@ -708,6 +636,7 @@ private fun HandwritingFunctionKey(action: String, onClick: () -> Unit, backgrou
+@@ -708,6 +584,7 @@ private fun HandwritingFunctionKey(action: String, onClick: () -> Unit, backgrou
          "enter" -> actionKeyIcon(enterText)
          "space" -> Icons.Default.SpaceBar
          "ime_switch" -> Icons.Default.Language
@@ -1440,7 +1475,7 @@ index 8e4a37edf..4238fa328 100644
 +        "space" to bottom.space, "ink_settings" to bottom.language, "enter" to bottom.enter)
  }
 diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardHandwriting.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardHandwriting.kt
-index 652522620..d987426f3 100644
+index 652522620..c789d3efb 100644
 --- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardHandwriting.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardHandwriting.kt
 @@ -267,6 +267,7 @@ internal fun rememberKeyboardInk(
@@ -1534,16 +1569,33 @@ index 652522620..d987426f3 100644
                  val firstText = segments.firstOrNull()?.candidates?.firstOrNull()?.char.orEmpty()
                  val isSingleHan = firstText.length == 1 && com.kingzcheung.xime.handwriting.HandwritingCandidatePolicy.isHanCharacter(firstText)
                  val joinTail = if (isSingleHan) previous else null
-@@ -450,7 +416,8 @@ internal suspend fun recognizeChinese(
-                 fastPredictFn = { seg, topK -> predict(seg, topK, includeRare = false) },
-                 finalPredictFn = { seg, topK -> predict(seg, topK, includeRare = true) },
-             ).segments
+@@ -442,21 +408,11 @@ internal suspend fun recognizeChinese(
+                 return com.kingzcheung.xime.settings.CharacterSwitchLists.withoutHidden(context,
+                     HandwritingEngine.predict(seg, topK, InputLanguage.CHINESE, includeRare = includeRare)) { it.char }
+             }
+-            val recognizer = chineseRecognizer
+-                ?: OverlappedHandwritingRecognizer(hanWideRatio = OverlappedHandwritingRecognizer.HAN_WIDE_RATIO)
+-            val rawSegments = recognizer.recognizeDeferred(
+-                points,
+-                gaps,
+-                fastPredictFn = { seg, topK -> predict(seg, topK, includeRare = false) },
+-                finalPredictFn = { seg, topK -> predict(seg, topK, includeRare = true) },
+-            ).segments
 -            val segments = com.kingzcheung.xime.handwriting.EnglishWordRecognizer.maybeRescueMixedChinese(context, points, rawSegments)
-+            val segments = com.kingzcheung.xime.handwriting.HandwritingUnify.apply(points, gaps,
-+                    com.kingzcheung.xime.handwriting.EnglishWordRecognizer.maybeRescueMixedChinese(context, points, rawSegments))
-             val firstText = segments.firstOrNull()?.candidates?.firstOrNull()?.char.orEmpty()
-             val isSingleHan = firstText.length == 1 && com.kingzcheung.xime.handwriting.HandwritingCandidatePolicy.isHanCharacter(firstText)
-             com.kingzcheung.xime.handwriting.HandwritingJoin.join(
+-            val firstText = segments.firstOrNull()?.candidates?.firstOrNull()?.char.orEmpty()
+-            val isSingleHan = firstText.length == 1 && com.kingzcheung.xime.handwriting.HandwritingCandidatePolicy.isHanCharacter(firstText)
+-            com.kingzcheung.xime.handwriting.HandwritingJoin.join(
+-                if (isSingleHan) previous else null, points, segments,
+-                OverlappedHandwritingRecognizer.DEFAULT_MAX_STROKES_PER_SEGMENT,
+-            ) { predict(it, 8, includeRare = true) }
++            // 只认单字：整板笔迹当一个字，不切分、不连写
++            val candidates = predict(points, 10, includeRare = true)
++            val segments = if (candidates.isEmpty()) emptyList()
++            else listOf(OverlappedHandwritingRecognizer.Segment(0, points.size, candidates))
++            com.kingzcheung.xime.handwriting.HandwritingUnify.apply(points, gaps, segments)
+         }
+     }
+ }
 diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardInputPreferences.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardInputPreferences.kt
 index b8970ead3..5311d755a 100644
 --- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardInputPreferences.kt
@@ -1622,7 +1674,7 @@ index b8970ead3..5311d755a 100644
              .putString("qwerty_stagger_mode", qwertyStagger.name)
              .putFloat("qwerty_stagger_custom", qwertyStaggerCustom.coerceIn(QWERTY_STAGGER_MIN, QWERTY_STAGGER_MAX))
 diff --git a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt
-index d6459c1c5..deb6af720 100644
+index d6459c1c5..4c7a9c2ff 100644
 --- a/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt
 +++ b/app/src/main/java/com/kingzcheung/xime/ui/keyboard/KeyboardView.kt
 @@ -533,8 +533,11 @@ fun KeyboardView(
@@ -1730,7 +1782,19 @@ index d6459c1c5..deb6af720 100644
              DisposableEffect(handwritingPending) {
                  viewModel.confirmPendingHandwriting = { if (handwritingPending.size > 0) confirmHandwriting() }
                  onDispose { viewModel.confirmPendingHandwriting = null }
-@@ -1622,10 +1665,10 @@ fun KeyboardView(
+@@ -1596,6 +1639,11 @@ fun KeyboardView(
+             // （expandedCandidates，展开时服务层重新拉取）；非展开态候选栏保持
+             // 引擎当前页（"每页候选词数"）
+             val isHandwritingPage = underlyingPage is KeyboardPage.Main && underlyingPage.type == MainType.HANDWRITING
++            // 手写时不要联想字：联想是上屏后异步回来的，一出现就清掉
++            val hasAssociations = candidateState.value.associationCandidates.isNotEmpty()
++            androidx.compose.runtime.LaunchedEffect(isHandwritingPage, hasAssociations) {
++                if (isHandwritingPage && hasAssociations) callbacks.onClearAssociation?.invoke()
++            }
+             val keyboardInkSurfaceReady = page is KeyboardPage.Main && !isHandwritingPage && !candidatePageExpanded
+             // Panel/input-session/overlay changes discard unconfirmed ink, never alter host text.
+             LaunchedEffect(isHandwritingPage, state.inputSessionId, state.inputProfile.language, keyboardInkSurfaceReady) {
+@@ -1622,10 +1670,10 @@ fun KeyboardView(
              val keyboardInk = if (!keyboardInkOn && !penInkOn) null else rememberKeyboardInk(
                  sessionKey = state.inputSessionId,
                  canStart = { !candidateState.value.isComposing },
@@ -1744,7 +1808,7 @@ index d6459c1c5..deb6af720 100644
                  pendingTail = { handwritingPending.tail() },
                  onRecognition = { segments ->
                      handwritingPending.append(segments)
-@@ -1636,6 +1679,7 @@ fun KeyboardView(
+@@ -1636,6 +1684,7 @@ fun KeyboardView(
                      refreshHandwritingCandidates()
                  },
                  onKey = { key -> keyboardInkKey[0]?.invoke(key) },
@@ -1752,7 +1816,7 @@ index d6459c1c5..deb6af720 100644
                  fingers = keyboardInkOn,
                  pen = penInkOn,
              )
-@@ -3126,7 +3170,7 @@ fun KeyboardView(
+@@ -3126,7 +3175,7 @@ fun KeyboardView(
                          val onKeyboardInkKey: (String) -> Unit = { key ->
                              val base = inkKeyBase[0] ?: fullScreenOnKeyPress
                              when {
@@ -1761,15 +1825,29 @@ index d6459c1c5..deb6af720 100644
                                  key == "delete" -> { handwritingPending.deleteLast(); refreshHandwritingCandidates() }
                                  key == "clear_all" || key == "clear_composition" -> clearHandwriting()
                                  key == "space" -> confirmHandwriting()
-@@ -3280,6 +3324,7 @@ fun KeyboardView(
+@@ -3280,6 +3329,7 @@ fun KeyboardView(
                              sessionKey = state.inputSessionId,
                              bottomPaddingDp = 0,
                              onKeyPress = { key ->
-+                                if (key != "expand" && key != "collapse") dropCommittedCandidates()
++                                if (key != "expand" && key != "collapse" && key != "delete") dropCommittedCandidates()
                                  when (key) {
                                      "expand" -> callbacks.onHandwritingExpand?.invoke(true)
                                      "collapse" -> callbacks.onHandwritingExpand?.invoke(false)
-@@ -3312,7 +3357,7 @@ fun KeyboardView(
+@@ -3287,7 +3337,12 @@ fun KeyboardView(
+                                         if (handwritingPending.size > 0) {
+                                             handwritingPending.deleteLast()
+                                             refreshHandwritingCandidates()
+-                                        } else callbacks.onKeyPress("delete", false)
++                                        } else {
++                                            // 刚自动上屏的首选字整个删掉，候选一起收起
++                                            val count = handwritingCommitted?.let { it.codePointCount(0, it.length) } ?: 1
++                                            dropCommittedCandidates()
++                                            repeat(count) { callbacks.onKeyPress("delete", false) }
++                                        }
+                                     }
+                                     "clear_all", "clear_composition" -> {
+                                         if (handwritingPending.size > 0) clearHandwriting()
+@@ -3312,7 +3367,7 @@ fun KeyboardView(
                                      else -> { confirmHandwriting(); callbacks.onCommitText?.invoke(key) }
                                  }
                              },
@@ -1778,7 +1856,7 @@ index d6459c1c5..deb6af720 100644
                              pendingTail = { handwritingPending.tail() },
                              onRecognition = { segments ->
                                  if (segments.any { it.replacesPending }) handwritingPending.clear()
-@@ -3327,6 +3372,10 @@ fun KeyboardView(
+@@ -3327,6 +3382,10 @@ fun KeyboardView(
                              onButtonFeedback = { key ->
                                  callbacks.onKeyPressDown?.invoke(key)
                              },
@@ -1789,7 +1867,7 @@ index d6459c1c5..deb6af720 100644
                              clearSignal = handwritingClearSignal,
                              keyBackgroundColor = keyBgColor,
                              keyTextColor = keyTextColor,
-@@ -3807,6 +3856,7 @@ fun KeyboardView(
+@@ -3807,6 +3866,7 @@ fun KeyboardView(
                              }
                          },
                          onBack = { viewModel.returnToTextKeyboard() },
